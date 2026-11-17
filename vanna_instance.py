@@ -24,11 +24,15 @@ Vanna 实例初始化模块 — 多数据库后端动态注入。
 from __future__ import annotations
 
 import logging
-import os
 from typing import Optional
 
 from config import AppConfig, get_config
 from database_adapter import DatabaseAdapter, DatabaseAdapterFactory
+from embedding import (
+    TeiEmbeddingFunction,
+    discard_incompatible_training_collections,
+    stamp_training_collections,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +153,7 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
     """创建并返回配置好的 Vanna 实例。
 
     执行流程:
-        1. 加载配置（环境变量 / YAML）
+        1. 加载配置（从 .env 或进程环境变量加载）
         2. 通过 DatabaseAdapterFactory 创建数据库适配器
         3. 初始化 Vanna 实例（ChromaDB + OpenAI）
         4. 动态注入适配器的 run_sql 函数到 Vanna 实例
@@ -159,7 +163,7 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
     确保不同数据库的 DDL、文档和 SQL 示例存储在独立的向量空间中。
 
     Args:
-        config: 应用配置对象。为 None 时自动从环境变量/YAML 加载。
+        config: 应用配置对象。为 None 时自动从 .env / 进程环境变量加载。
 
     Returns:
         配置好的 VannaBase 实例，已注入 ``run_sql`` 函数，
@@ -176,13 +180,16 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
     db_config = config.database
     llm_config = config.llm
     vs_config = config.vector_store
+    embedding_config = config.embedding
 
     logger.info(
-        "初始化 Vanna 实例: db_type=%s, llm_model=%s, chromadb_path=%s",
+        "初始化 Vanna 实例: db_type=%s, llm_model=%s, embedding_model=%s, chromadb_path=%s",
         db_config.type,
         llm_config.model,
+        embedding_config.model,
         vs_config.path,
     )
+    discard_incompatible_training_collections(vs_config.path, embedding_config.model)
 
     # 2. 创建数据库适配器
     adapter: DatabaseAdapter = DatabaseAdapterFactory.create(
@@ -199,12 +206,14 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
         "temperature": llm_config.temperature,
         # 向量存储配置 — 按数据库类型隔离训练数据
         "path": vs_config.path,
+        "embedding_function": TeiEmbeddingFunction(embedding_config),
         # SQL 方言 — 由适配器决定，影响 LLM 生成 SQL 的语法风格
         "dialect": adapter.dialect,
     }
 
     # 4. 创建 Vanna 实例
     vn = MultiDbVanna(config=vanna_config)
+    stamp_training_collections(vn, embedding_config.model)
 
     # 5. 动态注入 run_sql 函数
     vn.run_sql = adapter.run_sql_func
@@ -225,80 +234,3 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
     return vn
 
 
-# ---------------------------------------------------------------------------
-# 便捷函数
-# ---------------------------------------------------------------------------
-
-
-def create_vanna_from_env(
-    db_type: Optional[str] = None,
-    db_host: Optional[str] = None,
-    db_port: Optional[int] = None,
-    db_name: Optional[str] = None,
-    db_user: Optional[str] = None,
-    db_password: Optional[str] = None,
-    llm_model: Optional[str] = None,
-    openai_api_key: Optional[str] = None,
-    llm_base_url: Optional[str] = None,
-    chromadb_path: Optional[str] = None,
-) -> VannaBase:
-    """从环境变量或显式参数创建 Vanna 实例。
-
-    显式传入的参数优先于环境变量。未传入的参数从环境变量读取。
-
-    Args:
-        db_type: 数据库类型，默认读 DB_TYPE 环境变量。
-        db_host: 数据库主机，默认读 DB_HOST 环境变量。
-        db_port: 数据库端口，默认读 DB_PORT 环境变量。
-        db_name: 数据库名，默认读 DB_NAME 环境变量。
-        db_user: 数据库用户名，默认读 DB_USER 环境变量。
-        db_password: 数据库密码，默认读 DB_PASSWORD 环境变量。
-        llm_model: LLM 模型名，默认读 LLM_MODEL 环境变量。
-        openai_api_key: OpenAI API Key，默认读 OPENAI_API_KEY 环境变量。
-        llm_base_url: OpenAI 兼容 API 的 base URL，默认读 LLM_BASE_URL 环境变量。
-            为空时使用 OpenAI 官方地址。
-        chromadb_path: ChromaDB 路径，默认自动按数据库类型隔离。
-
-    Returns:
-        配置好的 VannaBase 实例。
-    """
-    from config import DatabaseConfig, LLMConfig, VectorStoreConfig, load_config
-
-    # 确定数据库类型
-    resolved_db_type = db_type or os.getenv("DB_TYPE", "postgresql")
-
-    # 构建配置
-    database = DatabaseConfig(
-        type=resolved_db_type,
-        host=db_host or os.getenv("DB_HOST", "127.0.0.1"),
-        port=db_port or int(os.getenv("DB_PORT", "0") or "0"),
-        name=db_name or os.getenv("DB_NAME", "postgres"),
-        user=db_user or os.getenv("DB_USER", ""),
-        password=db_password or os.getenv("DB_PASSWORD", ""),
-    )
-
-    llm = LLMConfig(
-        model=llm_model or os.getenv("LLM_MODEL", "gpt-4"),
-        api_key=openai_api_key or os.getenv("OPENAI_API_KEY", ""),
-        base_url=llm_base_url or os.getenv("LLM_BASE_URL", ""),
-    )
-
-    # ChromaDB 路径：优先显式参数 > 环境变量 > 按类型自动隔离
-    if chromadb_path:
-        vs_path = chromadb_path
-    elif os.getenv("CHROMADB_PATH"):
-        vs_path = os.getenv("CHROMADB_PATH", "")
-    else:
-        vs_path = f"./chromadb_data_{resolved_db_type.lower()}"
-
-    vector_store = VectorStoreConfig(path=vs_path)
-    retrieval = load_config().retrieval
-
-    app_config = AppConfig(
-        database=database,
-        llm=llm,
-        vector_store=vector_store,
-        retrieval=retrieval,
-    )
-
-    return create_vanna(config=app_config)

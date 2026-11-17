@@ -9,8 +9,11 @@ import pandas as pd
 
 from config import (
     AppConfig,
+    DOCKER_LOOPBACK_ALIAS_ENV,
     DatabaseConfig,
+    EmbeddingConfig,
     LLMConfig,
+    MCPConfig,
     RetrievalConfig,
     VectorStoreConfig,
     load_config,
@@ -37,6 +40,17 @@ class FakeVannaWithDocs(FakeVanna):
         return ["doc-1"]
 
 
+class _FailingVanna:
+    def get_related_ddl(self, question, **kwargs):
+        raise RuntimeError("embedding down")
+
+    def get_related_documentation(self, question, **kwargs):
+        raise RuntimeError("embedding down")
+
+    def get_similar_question_sql(self, question, **kwargs):
+        raise RuntimeError("embedding down")
+
+
 class FakeVannaWithRetrievalKwargs(FakeVannaWithDocs):
     def __init__(self):
         self.received_kwargs = []
@@ -54,9 +68,23 @@ class FakeVannaWithRetrievalKwargs(FakeVannaWithDocs):
         return super().get_similar_question_sql(question)
 
 
+def retrieval_config(**overrides):
+    config = {
+        "enabled": True,
+        "rerank_enabled": False,
+        "rerank_base_url": "http://rerank.test/v1/rerank",
+        "rerank_api_key": "",
+        "rerank_model": "test-reranker",
+        "rerank_timeout": 3,
+        "max_results": 2,
+    }
+    config.update(overrides)
+    return config
+
+
 class RetrievalServiceTests(unittest.TestCase):
     def test_retrieve_keeps_other_sources_when_one_source_fails(self):
-        service = RetrievalService(FakeVanna(), {"rerank_enabled": False})
+        service = RetrievalService(FakeVanna(), retrieval_config())
 
         result = service.retrieve("问题")
 
@@ -68,11 +96,10 @@ class RetrievalServiceTests(unittest.TestCase):
     def test_rerank_reorders_only_ddl_and_docs(self):
         service = RetrievalService(
             FakeVannaWithDocs(),
-            {
-                "rerank_enabled": True,
-                "rerank_api_key": "test-key",
-                "max_results": 2,
-            },
+            retrieval_config(
+                rerank_enabled=True,
+                rerank_api_key="test-key",
+            ),
         )
         service._request_rerank = Mock(
             return_value=[
@@ -91,7 +118,7 @@ class RetrievalServiceTests(unittest.TestCase):
     def test_rerank_failure_returns_original_context(self):
         service = RetrievalService(
             FakeVannaWithDocs(),
-            {"rerank_enabled": True, "rerank_api_key": "test-key"},
+            retrieval_config(rerank_enabled=True, rerank_api_key="test-key"),
         )
         service._request_rerank = Mock(side_effect=RuntimeError("timeout"))
 
@@ -104,7 +131,7 @@ class RetrievalServiceTests(unittest.TestCase):
     def test_empty_rerank_response_returns_original_context(self):
         service = RetrievalService(
             FakeVannaWithDocs(),
-            {"rerank_enabled": True, "rerank_api_key": "test-key"},
+            retrieval_config(rerank_enabled=True, rerank_api_key="test-key"),
         )
         service._request_rerank = Mock(return_value=[])
 
@@ -114,6 +141,42 @@ class RetrievalServiceTests(unittest.TestCase):
         self.assertEqual(result["doc_list"], ["doc-1"])
         self.assertFalse(result["stats"]["reranked"])
 
+    @patch("retrieval_service.requests.post")
+    def test_rerank_uses_tei_without_api_key(self, post):
+        response = Mock(status_code=200)
+        response.json.return_value = [
+            {"index": 1, "score": 0.91},
+            {"index": 0, "score": 0.2},
+        ]
+        post.return_value = response
+        service = RetrievalService(
+            FakeVannaWithDocs(),
+            retrieval_config(
+                rerank_enabled=True,
+                rerank_api_key="",
+                rerank_base_url="http://127.0.0.1:8002",
+            ),
+        )
+
+        result = service.retrieve("问题")
+
+        body = post.call_args.kwargs["json"]
+        headers = post.call_args.kwargs["headers"]
+        self.assertEqual(post.call_args.args[0], "http://127.0.0.1:8002/rerank")
+        self.assertEqual(body["query"], "问题")
+        self.assertEqual(body["texts"], ["ddl-1", "doc-1"])
+        self.assertNotIn("documents", body)
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(result["ddl_list"], ["ddl-1"])
+        self.assertEqual(result["doc_list"], ["doc-1"])
+        self.assertTrue(result["stats"]["reranked"])
+
+    def test_embedding_retrieval_failure_stops_the_question(self):
+        service = RetrievalService(_FailingVanna(), retrieval_config())
+
+        with self.assertRaises(RuntimeError):
+            service.retrieve("问题")
+
     def test_generate_sql_uses_reranked_context(self):
         vn = Mock()
         vn.get_sql_prompt.return_value = [{"role": "user", "content": "prompt"}]
@@ -121,9 +184,7 @@ class RetrievalServiceTests(unittest.TestCase):
         vn.extract_sql.side_effect = lambda value: value
         service = RetrievalService(
             vn,
-            {
-                "rerank_enabled": False,
-            },
+            retrieval_config(),
         )
         service.retrieve = Mock(
             return_value={
@@ -142,7 +203,7 @@ class RetrievalServiceTests(unittest.TestCase):
 
     def test_generate_sql_passes_kwargs_to_retrieval_sources(self):
         vn = FakeVannaWithRetrievalKwargs()
-        service = RetrievalService(vn, {"rerank_enabled": False})
+        service = RetrievalService(vn, retrieval_config())
         service.vn.get_sql_prompt = Mock(return_value=[])
         service.vn.submit_prompt = Mock(return_value="SELECT 1")
         service.vn.extract_sql = Mock(return_value="SELECT 1")
@@ -157,7 +218,7 @@ class RetrievalServiceTests(unittest.TestCase):
         vn.get_sql_prompt.return_value = [{"role": "user", "content": "prompt"}]
         vn.submit_prompt.return_value = "intermediate_sql SELECT value FROM t"
         vn.extract_sql.side_effect = lambda value: value
-        service = RetrievalService(vn, {"rerank_enabled": False})
+        service = RetrievalService(vn, retrieval_config())
         service.retrieve = Mock(
             return_value={
                 "question_sql_list": [],
@@ -194,6 +255,95 @@ class RetrievalServiceTests(unittest.TestCase):
 
 
 class RetrievalIntegrationTests(unittest.TestCase):
+    def test_load_config_requires_runtime_environment(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError) as context:
+                load_config()
+
+        self.assertIn("DB_TYPE", str(context.exception))
+
+    def test_load_config_reads_complete_runtime_environment(self):
+        runtime_env = {
+            "DB_TYPE": "sqlite",
+            "DB_HOST": "",
+            "DB_PORT": "0",
+            "DB_NAME": ":memory:",
+            "DB_USER": "",
+            "DB_PASSWORD": "",
+            "LLM_MODEL": "test-model",
+            "OPENAI_API_KEY": "test-key",
+            "LLM_BASE_URL": "",
+            "LLM_TEMPERATURE": "0.2",
+            "CHROMADB_PATH": "./test-chroma",
+            "EMBEDDING_BASE_URL": "http://127.0.0.1:8001",
+            "EMBEDDING_MODEL": "BAAI/bge-large-zh-v1.5",
+            "EMBEDDING_QUERY_INSTRUCTION": "为这个句子生成表示以用于检索相关文章：",
+            "EMBEDDING_TIMEOUT": "15",
+            "RETRIEVAL_ENABLED": "true",
+            "RERANK_ENABLED": "false",
+            "RERANK_BASE_URL": "http://rerank.test/v1/rerank",
+            "RERANK_API_KEY": "",
+            "RERANK_MODEL": "test-reranker",
+            "RERANK_TIMEOUT": "3",
+            "RERANK_MAX_RESULTS": "2",
+            "MCP_HOST": "127.0.0.1",
+            "MCP_PORT": "9100",
+            "MCP_TRANSPORT": "streamable-http",
+            "MCP_STATELESS": "true",
+            "MCP_JSON_RESPONSE": "true",
+            "MCP_MAX_REQUEST_BODY_SIZE": "1024",
+        }
+        with patch.dict(os.environ, runtime_env, clear=True):
+            config = load_config()
+
+        self.assertEqual(config.database.name, ":memory:")
+        self.assertEqual(config.llm.temperature, 0.2)
+        self.assertEqual(config.vector_store.path, "./test-chroma")
+        self.assertEqual(config.embedding.base_url, "http://127.0.0.1:8001")
+        self.assertEqual(config.embedding.model, "BAAI/bge-large-zh-v1.5")
+        self.assertEqual(config.retrieval.rerank_timeout, 3.0)
+        self.assertEqual(config.mcp.port, 9100)
+
+    def test_load_config_rewrites_only_loopback_model_urls(self):
+        runtime_env = {
+            "DB_TYPE": "sqlite",
+            "DB_HOST": "127.0.0.1",
+            "DB_PORT": "0",
+            "DB_NAME": ":memory:",
+            "DB_USER": "",
+            "DB_PASSWORD": "",
+            "LLM_MODEL": "test-model",
+            "OPENAI_API_KEY": "test-key",
+            "LLM_BASE_URL": "http://127.0.0.1:9000/v1",
+            "LLM_TEMPERATURE": "0.2",
+            "CHROMADB_PATH": "./test-chroma",
+            "EMBEDDING_BASE_URL": "http://127.0.0.1:8001",
+            "EMBEDDING_MODEL": "BAAI/bge-large-zh-v1.5",
+            "EMBEDDING_QUERY_INSTRUCTION": "instr",
+            "EMBEDDING_TIMEOUT": "15",
+            "RETRIEVAL_ENABLED": "true",
+            "RERANK_ENABLED": "true",
+            "RERANK_BASE_URL": "http://localhost:8002",
+            "RERANK_API_KEY": "",
+            "RERANK_MODEL": "test-reranker",
+            "RERANK_TIMEOUT": "3",
+            "RERANK_MAX_RESULTS": "2",
+            "MCP_HOST": "127.0.0.1",
+            "MCP_PORT": "9100",
+            "MCP_TRANSPORT": "streamable-http",
+            "MCP_STATELESS": "true",
+            "MCP_JSON_RESPONSE": "true",
+            "MCP_MAX_REQUEST_BODY_SIZE": "1024",
+            DOCKER_LOOPBACK_ALIAS_ENV: "host.docker.internal",
+        }
+        with patch.dict(os.environ, runtime_env, clear=True):
+            config = load_config()
+
+        self.assertEqual(config.embedding.base_url, "http://host.docker.internal:8001")
+        self.assertEqual(config.retrieval.rerank_base_url, "http://host.docker.internal:8002")
+        self.assertEqual(config.llm.base_url, "http://127.0.0.1:9000/v1")
+        self.assertEqual(config.database.host, "127.0.0.1")
+
     def test_vanna_delegates_generate_sql_to_retrieval_service(self):
         vn = MultiDbVanna.__new__(MultiDbVanna)
         vn.retrieval_service = Mock(generate_sql=Mock(return_value="SELECT 1"))
@@ -204,26 +354,6 @@ class RetrievalIntegrationTests(unittest.TestCase):
         vn.retrieval_service.generate_sql.assert_called_once_with(
             "查询", allow_llm_to_see_data=False
         )
-
-    def test_retrieval_config_reads_environment_without_exposing_key(self):
-        with patch.dict(
-            os.environ,
-            {
-                "RETRIEVAL_ENABLED": "true",
-                "RERANK_ENABLED": "true",
-                "RERANK_API_KEY": "secret-value",
-                "RERANK_TIMEOUT": "7",
-                "RERANK_MAX_RESULTS": "4",
-            },
-            clear=False,
-        ):
-            config = load_config()
-
-        self.assertTrue(config.retrieval.enabled)
-        self.assertTrue(config.retrieval.rerank_enabled)
-        self.assertEqual(config.retrieval.rerank_api_key, "secret-value")
-        self.assertEqual(config.retrieval.rerank_timeout, 7.0)
-        self.assertEqual(config.retrieval.max_results, 4)
 
     def test_ask_passes_allow_llm_to_see_data_to_generate_sql(self):
         vn = MultiDbVanna.__new__(MultiDbVanna)
@@ -249,15 +379,53 @@ class RetrievalIntegrationTests(unittest.TestCase):
 
     def test_create_vanna_attaches_retrieval_service_after_sql_adapter(self):
         config = AppConfig(
-            database=DatabaseConfig(type="sqlite", name=":memory:"),
-            llm=LLMConfig(api_key="test-key"),
+            database=DatabaseConfig(
+                type="sqlite",
+                host="",
+                port=0,
+                name=":memory:",
+                user="",
+                password="",
+            ),
+            llm=LLMConfig(
+                model="test-model",
+                api_key="test-key",
+                base_url="",
+                temperature=0.2,
+            ),
             vector_store=VectorStoreConfig(path="test-chroma"),
-            retrieval=RetrievalConfig(enabled=True, rerank_enabled=False),
+            embedding=EmbeddingConfig(
+                base_url="http://127.0.0.1:8001",
+                model="BAAI/bge-large-zh-v1.5",
+                query_instruction="instr",
+                timeout=15,
+            ),
+            mcp=MCPConfig(
+                host="127.0.0.1",
+                port=9100,
+                transport="streamable-http",
+                stateless=True,
+                json_response=True,
+                max_request_body_size=1024,
+            ),
+            retrieval=RetrievalConfig(
+                enabled=True,
+                rerank_enabled=False,
+                rerank_base_url="http://rerank.test/v1/rerank",
+                rerank_api_key="",
+                rerank_model="test-reranker",
+                rerank_timeout=3,
+                max_results=2,
+            ),
         )
         fake_vn = Mock()
         fake_adapter = Mock(run_sql_func=Mock(), dialect="SQLite")
 
-        with patch.object(vanna_instance, "MultiDbVanna", return_value=fake_vn), patch.object(
+        with patch.object(
+            vanna_instance, "discard_incompatible_training_collections"
+        ), patch.object(vanna_instance, "stamp_training_collections"), patch.object(
+            vanna_instance, "MultiDbVanna", return_value=fake_vn
+        ), patch.object(
             vanna_instance.DatabaseAdapterFactory, "create", return_value=fake_adapter
         ):
             result = vanna_instance.create_vanna(config)

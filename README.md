@@ -79,7 +79,7 @@ vanna-mcp-server/
 ├── vanna_instance.py      # Vanna 实例初始化（多数据库动态注入）
 ├── retrieval_service.py   # 内部三路召回与可选 Rerank 服务
 ├── database_adapter.py    # 多数据库适配器工厂（MySQL/PG/达梦/SQLite/SQLServer）
-├── config.py              # 配置管理（环境变量 + YAML 双模式）
+├── config.py              # 配置管理（基于 .env 与进程环境变量的类型化配置）
 ├── requirements.txt       # Python 依赖
 ├── run.sh                 # 启动脚本（含依赖检查和环境变量加载）
 ├── Dockerfile             # Docker 容器化部署文件
@@ -119,13 +119,20 @@ vanna-mcp-server/
 - 训练数据按数据库类型自动隔离（`./chromadb_data_{db_type}`），避免不同数据库的 DDL/SQL 互相干扰
 - 训练数据持久化存储，服务重启后不丢失
 - 支持 `auto_train`：`ask` 工具默认启用自动训练，成功的问数自动加入训练数据
+- 训练库初始化会先清空 `CHROMADB_PATH` 中已有的 DDL、文档和 Question-SQL，再写入当前 MySQL 库的表结构（含 `va_dictionary_tbl` 代码映射）以及 `data/equipment_sql_examples.xlsx`：
+
+```bash
+python train.py
+python train.py --excel data/equipment_sql_examples.xlsx
+```
+
+宿主机写入 `.env` 里的 `CHROMADB_PATH`。Compose 里的训练库是命名卷 `chromadb_data`，需要在容器内执行同一命令才会写进那一卷。Embedding 服务必须已启动。
 
 ### 配置管理
 
-- 支持环境变量和 YAML 配置文件双模式，YAML 优先级高于环境变量
-- YAML 中支持 `${VAR_NAME}` 语法引用环境变量，敏感信息不必明文写入
-- 配置项涵盖数据库连接、LLM 模型、向量存储、MCP Server 全部参数
-- 通过 `CONFIG_YAML_PATH` 环境变量指定 YAML 配置文件路径
+- 统一通过 `.env` 环境变量文件及进程环境变量进行配置（单一配置源）
+- 配置项涵盖数据库连接、LLM 模型、向量存储、Retrieval 与 Rerank、MCP Server 全部参数
+- 提供 `.env.example` 完整配置模板，本地开发与 Docker 容器环境共享同一套配置定义
 
 ---
 
@@ -235,71 +242,31 @@ curl http://localhost:8000/vanna/mcp
 | `LLM_MODEL` | ✅ | `gpt-4` | LLM 模型名称 |
 | `OPENAI_API_KEY` | ✅ | - | OpenAI API Key（或其他兼容 LLM 的 API Key） |
 | `LLM_BASE_URL` | ❌ | - | OpenAI 兼容 API 的 Base URL，留空使用 OpenAI 官方地址。设置后可接入 DeepSeek、智谱、通义千问、Ollama 等任意 OpenAI 兼容模型 |
-| `CHROMADB_PATH` | ❌ | 自动隔离 | ChromaDB 路径，未设置时自动为 `./chromadb_data_{db_type}` |
+| `LLM_TEMPERATURE` | ❌ | `0.7` | LLM 请求温度 |
+| `CHROMADB_PATH` | ❌ | `./chromadb_data` | ChromaDB 持久化存储路径 |
+| `EMBEDDING_BASE_URL` | ✅ | `http://127.0.0.1:8001` | TEI Embedding 地址。容器内环回地址会改写为 `host.docker.internal` |
+| `EMBEDDING_MODEL` | ✅ | `BAAI/bge-large-zh-v1.5` | 训练库所属的 Embedding 模型 |
+| `EMBEDDING_QUERY_INSTRUCTION` | ✅ | `为这个句子生成表示以用于检索相关文章：` | 只加在问句 Embedding 上的检索指令 |
+| `EMBEDDING_TIMEOUT` | ✅ | `15` | Embedding 请求超时时间（秒） |
 | `RETRIEVAL_ENABLED` | ❌ | `true` | 是否启用内部 RetrievalService |
-| `RERANK_ENABLED` | ❌ | `false` | 是否启用外部 Rerank 二阶段精排 |
-| `RERANK_BASE_URL` | ❌ | SiliconFlow | Rerank API 地址 |
-| `RERANK_API_KEY` | ❌ | - | Rerank API Key，仅从环境变量读取 |
-| `RERANK_MODEL` | ❌ | `BAAI/bge-reranker-v2-m3` | Rerank 模型名称 |
+| `RERANK_ENABLED` | ✅ | `true` | 是否启用外部 Rerank 二阶段精排 |
+| `RERANK_BASE_URL` | ✅ | `http://127.0.0.1:8002` | TEI Rerank 地址。容器内环回地址会改写为 `host.docker.internal` |
+| `RERANK_API_KEY` | ✅ | 空 | Rerank API Key。TEI 不需要密钥，留空即可 |
+| `RERANK_MODEL` | ✅ | `BAAI/bge-reranker-v2-m3` | Rerank 模型名称 |
 | `RERANK_TIMEOUT` | ❌ | `15` | Rerank 请求超时时间（秒） |
 | `RERANK_MAX_RESULTS` | ❌ | `10` | Rerank 返回的最大上下文数量 |
 | `MCP_HOST` | ❌ | `0.0.0.0` | MCP 服务监听地址 |
 | `MCP_PORT` | ❌ | `8000` | MCP 服务监听端口 |
+| `MCP_TRANSPORT` | ❌ | `streamable-http` | MCP 传输协议类型 |
+| `MCP_STATELESS` | ❌ | `true` | MCP 无状态模式 |
+| `MCP_JSON_RESPONSE` | ❌ | `true` | MCP JSON 响应格式 |
+| `MCP_MAX_REQUEST_BODY_SIZE` | ❌ | `8388608` | MCP 最大请求体大小（字节） |
 | `MCP_WORKERS` | ❌ | `1` | uvicorn worker 数量 |
-| `CONFIG_YAML_PATH` | ❌ | - | YAML 配置文件路径，设置后优先于环境变量 |
 | `VANNA_MOCK_MODE` | ❌ | `0` | 模拟模式（`1` 启用，不初始化 Vanna 实例） |
 
-**数据库默认端口和用户自动填充规则**：
+### 4.2 MCP Server 配置项
 
-| DB_TYPE | 默认端口 | 默认用户 |
-|---------|---------|---------|
-| `mysql` | 3306 | root |
-| `postgresql` | 5432 | postgres |
-| `dm` | 5236 | SYSDBA |
-| `sqlite` | 无（0） | 无 |
-| `sqlserver` | 1433 | sa |
-
-### 4.2 YAML 配置文件（可选）
-
-通过 `CONFIG_YAML_PATH` 环境变量指定 YAML 配置文件，YAML 优先级高于环境变量：
-
-```bash
-# 使用 YAML 配置文件启动
-CONFIG_YAML_PATH=config.yaml python server.py
-```
-
-```yaml
-# config.yaml
-database:
-  type: mysql
-  host: 127.0.0.1
-  port: 3306
-  name: vanna
-  user: root
-  password: ${DB_PASSWORD}    # 支持环境变量引用
-
-llm:
-  model: gpt-4
-  api_key: ${OPENAI_API_KEY}
-  base_url: ${LLM_BASE_URL}    # 可选，留空使用 OpenAI 官方，或填入兼容 API 地址
-  temperature: 0.7
-
-vector_store:
-  type: chromadb
-  path: ./chromadb_data_mysql
-
-mcp:
-  transport: streamable-http
-  host: 0.0.0.0
-  port: 8000
-  stateless: true
-  json_response: true
-  max_request_body_size: 8388608   # 8MB
-```
-
-### 4.3 MCP Server 配置项
-
-以下配置在 `server.py` 中通过 FastMCP 初始化参数设置：
+以下配置在 `server.py` 中通过 FastMCP 初始化参数设置（统一由 `config.py` 从 `.env` 读取）：
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
@@ -900,24 +867,14 @@ Vanna MCP Server 支持通过 `LLM_BASE_URL` 配置接入任意 OpenAI 兼容的
 
 ### 11.1 配置方式
 
-通过环境变量配置（推荐）：
+通过 `.env` 环境变量文件进行配置：
 
 ```bash
 # .env 文件
 LLM_MODEL=deepseek-chat
 OPENAI_API_KEY=sk-your-deepseek-api-key
 LLM_BASE_URL=https://api.deepseek.com/v1
-```
-
-或通过 YAML 配置文件：
-
-```yaml
-# config.yaml
-llm:
-  model: deepseek-chat
-  api_key: ${OPENAI_API_KEY}
-  base_url: https://api.deepseek.com/v1
-  temperature: 0.7
+LLM_TEMPERATURE=0.7
 ```
 
 > **原理**：Vanna 库的 `OpenAI_Chat` 类在创建 OpenAI 客户端时不支持 `base_url` 参数。本项目通过在 `MultiDbVanna.__init__()` 中预构建带 `base_url` 的 `OpenAI` 客户端实例，通过 `client` 参数注入，绕过此限制。

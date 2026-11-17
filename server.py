@@ -43,8 +43,7 @@ MCP 端点: http://<host>:<port>/vanna/mcp
 
 配置:
     所有 MCP Server 配置 (host/port/stateless/json_response/max_request_body_size)
-    通过 config.py 的 MCPConfig 统一管理, 支持环境变量和 YAML 两种方式。
-    详见 config.py 中的 EXAMPLE_YAML 和 EXAMPLE_ENV。
+    通过 config.py 的 MCPConfig 统一管理, 从 .env 或进程环境变量加载。
 
 作者: backend-dev-2
 日期: 2026-09-23
@@ -226,8 +225,7 @@ def _format_error(error: Exception) -> str:
 # ============================================================================
 from mcp.server.fastmcp import FastMCP
 
-# 从 config.py 加载 MCP 配置 (backend-dev-1 提供)
-# 支持环境变量和 YAML 两种配置方式, 优先级: YAML > 环境变量 > 默认值
+# 从 config.py 加载 MCP 配置（由 .env / 进程环境变量提供）
 _app_config = get_config()
 _mcp_config = _app_config.mcp
 
@@ -596,7 +594,7 @@ async def lifespan(app: Starlette):
 
     logger.info("Lifespan: creating Vanna instance...")
     try:
-        # create_vanna() 默认从 get_config() 加载配置 (环境变量 / YAML)
+        # create_vanna() 默认从 get_config() 加载配置 (.env / 进程环境变量)
         # 也可传入显式 AppConfig: create_vanna(config=app_config)
         _vanna_instance = create_vanna()
         logger.info(

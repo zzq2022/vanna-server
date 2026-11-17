@@ -36,22 +36,23 @@ RUN pip install -r requirements.txt
 # ============================================================
 # 复制项目源码
 # ============================================================
-COPY server.py vanna_instance.py config.py database_adapter.py web_server.py ./
+COPY server.py vanna_instance.py config.py database_adapter.py retrieval_service.py embedding.py schema_ddl.py train.py web_server.py ./
+COPY data ./data
 COPY run.sh ./
 
 # 设置启动脚本权限
 RUN chmod +x run.sh
 
 # 创建非 root 用户（安全最佳实践）
-RUN useradd -m -u 1000 vanna && chown -R vanna:vanna /app
+RUN useradd -m -u 1000 vanna && mkdir -p /app/chromadb_data && chown -R vanna:vanna /app
 USER vanna
 
 # 暴露服务端口：8000 (MCP Server), 8084 (Vanna Web UI)
 EXPOSE 8000 8084
 
-# 健康检查 — 通过 HTTP 请求检测服务是否正常运行
+# 健康检查 — 通过 MCP 标准 ping 请求检测服务是否正常运行
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 --start-period=15s \
-    CMD curl -f http://localhost:8000/vanna/mcp || exit 1
+    CMD curl -f -s -X POST http://localhost:8000/vanna/mcp -H "Content-Type: application/json" -H "Accept: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' || exit 1
 
 # 启动命令 — 使用 uvicorn 多 worker 部署
 # server:app 指向 server.py 文件中的 app 变量（Starlette ASGI 应用）

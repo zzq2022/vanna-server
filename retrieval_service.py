@@ -3,18 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import requests
-from config import (
-    DEFAULT_RERANK_BASE_URL,
-    DEFAULT_RERANK_MODEL,
-    DEFAULT_RERANK_TIMEOUT_SECONDS,
-    DEFAULT_RETRIEVAL_MAX_RESULTS,
-)
+from config import DEFAULT_RERANK_TIMEOUT, DEFAULT_RETRIEVAL_MAX_RESULTS, RetrievalConfig
 
 logger = logging.getLogger(__name__)
 
@@ -24,35 +18,27 @@ DEFAULT_RETRIEVAL_WORKERS = 3
 class RetrievalService:
     """三路向量召回和可选二阶段 Rerank 服务。"""
 
-    def __init__(self, vanna_instance: Any, config: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        vanna_instance: Any,
+        config: Optional[Union[RetrievalConfig, Dict[str, Any]]] = None,
+    ):
         self.vn = vanna_instance
-        self.config = config or {}
-        self.enabled = bool(self.config.get("enabled", True))
-        self.rerank_url = str(
-            self.config.get(
-                "rerank_base_url",
-                os.getenv("RERANK_BASE_URL", DEFAULT_RERANK_BASE_URL),
-            )
-        ).rstrip("/")
-        self.rerank_api_key = self.config.get(
-            "rerank_api_key", os.getenv("RERANK_API_KEY", "")
-        )
-        self.rerank_model = self.config.get(
-            "rerank_model", os.getenv("RERANK_MODEL", DEFAULT_RERANK_MODEL)
-        )
-        self.rerank_enabled = bool(self.config.get("rerank_enabled", False))
-        self.rerank_timeout = float(
-            self.config.get(
-                "rerank_timeout",
-                os.getenv("RERANK_TIMEOUT", DEFAULT_RERANK_TIMEOUT_SECONDS),
-            )
-        )
-        self.max_results = int(
-            self.config.get(
-                "max_results",
-                os.getenv("RERANK_MAX_RESULTS", DEFAULT_RETRIEVAL_MAX_RESULTS),
-            )
-        )
+        if isinstance(config, RetrievalConfig):
+            cfg = config.to_dict()
+        elif isinstance(config, dict):
+            cfg = config
+        else:
+            cfg = {}
+
+        self.config = cfg
+        self.enabled = bool(cfg.get("enabled", True))
+        self.rerank_url = str(cfg.get("rerank_base_url", "")).rstrip("/")
+        self.rerank_api_key = str(cfg.get("rerank_api_key", ""))
+        self.rerank_model = str(cfg.get("rerank_model", ""))
+        self.rerank_enabled = bool(cfg.get("rerank_enabled", False))
+        self.rerank_timeout = float(cfg.get("rerank_timeout", DEFAULT_RERANK_TIMEOUT))
+        self.max_results = int(cfg.get("max_results", DEFAULT_RETRIEVAL_MAX_RESULTS))
 
     def retrieve(
         self, question: str, options: Optional[Dict[str, Any]] = None
@@ -79,7 +65,7 @@ class RetrievalService:
             "reranked": False,
         }
 
-        if use_rerank and self.rerank_enabled and self.rerank_api_key:
+        if use_rerank and self.rerank_enabled and self.rerank_url:
             rerank_started_at = time.monotonic()
             try:
                 ddl_list, doc_list, rerank_stats = self._rerank_documents(
@@ -115,14 +101,22 @@ class RetrievalService:
                 name: executor.submit(method, question, **kwargs)
                 for name, method in retrieval_methods.items()
             }
-            results: Dict[str, List[Any]] = {}
+            results: Dict[str, Optional[List[Any]]] = {}
             for name, future in futures.items():
                 try:
                     results[name] = future.result() or []
                 except Exception as exc:
                     logger.warning("Retrieval source '%s' failed: %s", name, exc)
-                    results[name] = []
-        return results["ddl"], results["doc"], results["sql"]
+                    results[name] = None
+        if all(value is None for value in results.values()):
+            raise RuntimeError(
+                "Embedding retrieval failed for ddl, documentation, and question-SQL"
+            )
+        return (
+            results["ddl"] or [],
+            results["doc"] or [],
+            results["sql"] or [],
+        )
 
     def _rerank_documents(
         self,
@@ -139,7 +133,11 @@ class RetrievalService:
         if not documents:
             return list(ddl_list), list(doc_list), {"reranked": False}
 
-        results = self._request_rerank(question, documents, top_k)
+        results = self._ranked_results(
+            self._request_rerank(question, documents),
+            len(documents),
+            top_k,
+        )
         if not results:
             raise ValueError("Rerank response contains no ranked documents")
         reranked_ddl: List[str] = []
@@ -149,9 +147,9 @@ class RetrievalService:
             index = item.get("index")
             if not isinstance(index, int) or index < 0 or index >= len(documents):
                 raise ValueError("Rerank response contains an invalid document index")
-            score = item.get("relevance_score")
-            if isinstance(score, (int, float)):
-                scores.append(round(float(score), 4))
+            score = _result_score(item)
+            if score is not None:
+                scores.append(round(score, 4))
             document = documents[index]
             if document["type"] == "ddl":
                 reranked_ddl.append(document["content"])
@@ -168,35 +166,54 @@ class RetrievalService:
         }
 
     def _request_rerank(
-        self, question: str, documents: Sequence[Dict[str, str]], top_k: int
+        self, question: str, documents: Sequence[Dict[str, str]]
     ) -> List[Dict[str, Any]]:
-        headers = {
-            "Authorization": f"Bearer {self.rerank_api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.rerank_api_key:
+            headers["Authorization"] = f"Bearer {self.rerank_api_key}"
         endpoint = (
             self.rerank_url
             if self.rerank_url.endswith("/rerank")
             else f"{self.rerank_url}/rerank"
         )
-        response = requests.post(
-            endpoint,
-            json={
-                "model": self.rerank_model,
-                "query": question,
-                "documents": [item["content"] for item in documents],
-                "top_n": top_k or len(documents),
-            },
-            headers=headers,
-            timeout=self.rerank_timeout,
-        )
+        try:
+            response = requests.post(
+                endpoint,
+                json={
+                    "query": question,
+                    "texts": [item["content"] for item in documents],
+                    "truncate": True,
+                },
+                headers=headers,
+                timeout=self.rerank_timeout,
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError("Rerank request failed") from exc
         if response.status_code != 200:
             raise RuntimeError(f"Rerank request failed with HTTP {response.status_code}")
-        payload = response.json()
-        results = payload.get("results")
-        if not isinstance(results, list):
-            raise ValueError("Rerank response does not contain a results list")
-        return results
+        return _rerank_results(response.json())
+
+    def _ranked_results(
+        self,
+        results: Sequence[Dict[str, Any]],
+        document_count: int,
+        top_k: int,
+    ) -> List[Dict[str, Any]]:
+        for item in results:
+            index = item.get("index")
+            if not isinstance(index, int) or index < 0 or index >= document_count:
+                raise ValueError("Rerank response contains an invalid document index")
+        ranked = sorted(
+            results,
+            key=lambda item: (
+                _result_score(item)
+                if _result_score(item) is not None
+                else float("-inf")
+            ),
+            reverse=True,
+        )
+        limit = top_k or document_count
+        return list(ranked[:limit])
 
     def generate_sql(
         self,
@@ -254,3 +271,22 @@ class RetrievalService:
                 return f"Error running intermediate SQL: {exc}"
 
         return self.vn.extract_sql(llm_response)
+
+
+def _rerank_results(payload: Any) -> List[Dict[str, Any]]:
+    if isinstance(payload, list):
+        results = payload
+    elif isinstance(payload, dict) and isinstance(payload.get("results"), list):
+        results = payload["results"]
+    else:
+        raise ValueError("Rerank response does not contain a results list")
+    if not all(isinstance(item, dict) for item in results):
+        raise ValueError("Rerank response contains an invalid document index")
+    return results
+
+
+def _result_score(item: Dict[str, Any]) -> Optional[float]:
+    value = item.get("relevance_score", item.get("score"))
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None

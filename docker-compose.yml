@@ -1,0 +1,184 @@
+# ============================================================
+# Vanna MCP Server — Docker Compose 编排文件
+# 多数据库智能问数 MCP 服务
+# ============================================================
+# 使用方式：
+#   docker-compose up -d          — 后台启动
+#   docker-compose logs -f        — 查看日志
+#   docker-compose down           — 停止并移除容器
+#   docker-compose build          — 重新构建镜像
+# ============================================================
+
+version: "3.8"
+
+services:
+  vanna-mcp:
+    # 构建配置
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    # 容器名称
+    container_name: vanna-mcp-server
+
+    # 重启策略 — 异常退出后自动重启
+    restart: unless-stopped
+
+    # 端口映射 — 宿主机:容器
+    ports:
+      - "${MCP_PORT:-8000}:8000"
+
+    # 环境变量配置
+    environment:
+      # === 数据库配置 ===
+      DB_TYPE: ${DB_TYPE:-mysql}
+      DB_HOST: ${DB_HOST:-127.0.0.1}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_NAME: ${DB_NAME:-vanna}
+      DB_USER: ${DB_USER:-root}
+      DB_PASSWORD: ${DB_PASSWORD}
+
+      # === LLM 配置 ===
+      LLM_MODEL: ${LLM_MODEL:-gpt-4}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}    # OpenAI 兼容 API base URL，留空使用官方
+
+      # === 向量存储配置 ===
+      # ChromaDB 路径 — 未设置时自动按数据库类型隔离: /app/chromadb_data_{db_type}
+      CHROMADB_PATH: /app/chromadb_data
+
+      # === 检索增强配置 ===
+      RETRIEVAL_ENABLED: ${RETRIEVAL_ENABLED:-true}
+      RERANK_ENABLED: ${RERANK_ENABLED:-false}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-https://api.siliconflow.cn/v1/rerank}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_MODEL: ${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      RERANK_TIMEOUT: ${RERANK_TIMEOUT:-15}
+      RERANK_MAX_RESULTS: ${RERANK_MAX_RESULTS:-10}
+
+      # === MCP Server 配置 ===
+      MCP_HOST: ${MCP_HOST:-0.0.0.0}
+      MCP_PORT: ${MCP_PORT:-8000}
+
+      # === 高级配置（可选）===
+      # uvicorn worker 数量
+      # MCP_WORKERS: 4
+
+      # 模拟模式（接口测试时设为 1）
+      # VANNA_MOCK_MODE: 0
+
+    # 数据卷挂载
+    volumes:
+      # ChromaDB 持久化存储 — RAG 训练数据（DDL、文档、Q-SQL 对）
+      # 使用命名卷，数据在容器删除后仍然保留
+      - chromadb_data:/app/chromadb_data
+
+      # YAML 配置文件挂载（可选，设置后优先于环境变量）
+      # - ./config.yaml:/app/config.yaml:ro
+
+    # 健康检查
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/vanna/mcp"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+    # 日志配置
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # 网络配置
+    networks:
+      - vanna-net
+
+  vanna-web:
+    # 构建配置（复用 Dockerfile）
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    # 容器名称
+    container_name: vanna-web-server
+
+    # 重启策略
+    restart: unless-stopped
+
+    # 启动命令 — 运行 Vanna 原生 Flask Web 可视化服务
+    command: ["python", "web_server.py"]
+
+    # 端口映射 — 宿主机:容器
+    ports:
+      - "${WEB_PORT:-8084}:8084"
+
+    # 环境变量配置
+    environment:
+      # === 数据库配置 ===
+      DB_TYPE: ${DB_TYPE:-mysql}
+      DB_HOST: ${DB_HOST:-127.0.0.1}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_NAME: ${DB_NAME:-vanna}
+      DB_USER: ${DB_USER:-root}
+      DB_PASSWORD: ${DB_PASSWORD}
+
+      # === LLM 配置 ===
+      LLM_MODEL: ${LLM_MODEL:-gpt-4}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+
+      # === 向量存储配置（与 MCP 服务共享同一数据目录）===
+      CHROMADB_PATH: /app/chromadb_data
+
+      # === 检索增强配置（与 MCP 服务保持一致）===
+      RETRIEVAL_ENABLED: ${RETRIEVAL_ENABLED:-true}
+      RERANK_ENABLED: ${RERANK_ENABLED:-false}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-https://api.siliconflow.cn/v1/rerank}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_MODEL: ${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      RERANK_TIMEOUT: ${RERANK_TIMEOUT:-15}
+      RERANK_MAX_RESULTS: ${RERANK_MAX_RESULTS:-10}
+
+      # === Web 服务配置 ===
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: 8084
+
+    # 数据卷挂载 — 共享 ChromaDB，Web 录入的 DDL/文档/SQL 即时对 Agent 生效
+    volumes:
+      - chromadb_data:/app/chromadb_data
+
+    # 日志配置
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # 网络配置
+    networks:
+      - vanna-net
+
+    # 资源限制（可选，根据实际需求调整）
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 2G
+    #       cpus: "2.0"
+
+# ============================================================
+# 命名卷定义
+# ============================================================
+volumes:
+  # ChromaDB 向量数据库持久化存储
+  # 存储 RAG 训练数据：DDL 语句、业务文档、Question-SQL 示例对
+  chromadb_data:
+    driver: local
+
+# ============================================================
+# 网络定义
+# ============================================================
+networks:
+  vanna-net:
+    driver: bridge

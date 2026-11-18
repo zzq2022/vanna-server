@@ -22,6 +22,9 @@ dmPython>=2.5.38
 # SQL Server: pymssql 驱动（纯 Python 实现，无需系统级 ODBC 驱动）
 pymssql>=2.2.0
 
+# Oracle: python-oracledb Thin 驱动，无需安装 Oracle Client
+oracledb>=3.4,<5
+
 # --- LLM / AI ---
 openai>=1.0.0
 
@@ -30,7 +33,7 @@ openai>=1.0.0
 requests>=2.31.0
 
 # --- 向量存储 ---
-chromadb>=0.5.0
+chromadb==1.5.9
 
 # --- 数据处理 ---
 pandas>=2.0.0

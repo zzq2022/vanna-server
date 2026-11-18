@@ -4,8 +4,7 @@ Vanna 实例初始化模块 — 多数据库后端动态注入。
 继承 Vanna Legacy 架构的 ChromaDB_VectorStore + OpenAI_Chat，
 通过 DatabaseAdapterFactory 动态注入 ``run_sql`` 函数到 Vanna 实例。
 
-训练数据按数据库类型隔离：ChromaDB 路径为 ``./chromadb_data_{db_type}``，
-确保不同数据库的 DDL、文档、SQL 示例互不干扰。
+MCP、Web 和训练脚本通过 HTTP 连接同一个 Chroma 服务。
 
 接口契约:
     from vanna_instance import create_vanna
@@ -26,12 +25,18 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+import chromadb
+from chromadb.config import Settings
+from vanna.legacy.base import VannaBase
+from vanna.legacy.chromadb import ChromaDB_VectorStore
+from vanna.legacy.openai import OpenAI_Chat
+
 from config import AppConfig, get_config
 from database_adapter import DatabaseAdapter, DatabaseAdapterFactory
 from embedding import (
+    EMBEDDING_MODEL_METADATA_KEY,
     TeiEmbeddingFunction,
     discard_incompatible_training_collections,
-    stamp_training_collections,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,30 +45,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Vanna 实例类 — Legacy 架构混合封装
 # ---------------------------------------------------------------------------
-
-try:
-    from vanna.legacy.chromadb import ChromaDB_VectorStore
-    from vanna.legacy.openai import OpenAI_Chat
-    from vanna.legacy.base import VannaBase
-except ImportError:
-    # Vanna 未安装时提供占位类，便于类型检查和文档生成
-    logger.warning(
-        "Vanna 库未安装。请运行: pip install 'vanna[chromadb,openai]'"
-    )
-    VannaBase = object  # type: ignore[assignment, misc]
-
-    class ChromaDB_VectorStore(VannaBase):  # type: ignore[misc]
-        """ChromaDB 向量存储占位类（Vanna 未安装时使用）。"""
-
-        def __init__(self, config=None):  # noqa: D401
-            pass
-
-    class OpenAI_Chat(VannaBase):  # type: ignore[misc]
-        """OpenAI Chat LLM 占位类（Vanna 未安装时使用）。"""
-
-        def __init__(self, config=None):  # noqa: D401
-            pass
-
 
 class MultiDbVanna(ChromaDB_VectorStore, OpenAI_Chat):
     """支持多数据库后端的 Vanna 实例。
@@ -114,11 +95,18 @@ class MultiDbVanna(ChromaDB_VectorStore, OpenAI_Chat):
             openai_client = OpenAI(
                 api_key=config.get("api_key", ""),
                 base_url=base_url,
+                timeout=config.get("timeout"),
             )
             OpenAI_Chat.__init__(self, client=openai_client, config=config)
         else:
             # 无 base_url 时保持原有行为
             OpenAI_Chat.__init__(self, config=config)
+
+    def submit_prompt(self, prompt, **kwargs) -> str:
+        """统一拦截所有 LLM 输出，剥离思考链，确保返回纯净业务正文。"""
+        response = OpenAI_Chat.submit_prompt(self, prompt, **kwargs)
+        from retrieval_service import strip_model_thinking
+        return strip_model_thinking(response)
 
     def generate_sql(
         self,
@@ -159,8 +147,7 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
         4. 动态注入适配器的 run_sql 函数到 Vanna 实例
         5. 返回可用的 VannaBase 实例
 
-    训练数据按数据库类型隔离：ChromaDB 路径为 ``./chromadb_data_{db_type}``，
-    确保不同数据库的 DDL、文档和 SQL 示例存储在独立的向量空间中。
+    训练数据保存在配置所指向的 Chroma 服务中。
 
     Args:
         config: 应用配置对象。为 None 时自动从 .env / 进程环境变量加载。
@@ -183,13 +170,19 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
     embedding_config = config.embedding
 
     logger.info(
-        "初始化 Vanna 实例: db_type=%s, llm_model=%s, embedding_model=%s, chromadb_path=%s",
+        "初始化 Vanna 实例: db_type=%s, llm_model=%s, embedding_model=%s, chroma=%s:%s",
         db_config.type,
         llm_config.model,
         embedding_config.model,
-        vs_config.path,
+        vs_config.host,
+        vs_config.port,
     )
-    discard_incompatible_training_collections(vs_config.path, embedding_config.model)
+    chroma_client = chromadb.HttpClient(
+        host=vs_config.host,
+        port=vs_config.port,
+        settings=Settings(anonymized_telemetry=False),
+    )
+    discard_incompatible_training_collections(chroma_client, embedding_config.model)
 
     # 2. 创建数据库适配器
     adapter: DatabaseAdapter = DatabaseAdapterFactory.create(
@@ -204,8 +197,9 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
         "api_key": llm_config.api_key,
         "base_url": llm_config.base_url,
         "temperature": llm_config.temperature,
-        # 向量存储配置 — 按数据库类型隔离训练数据
-        "path": vs_config.path,
+        "timeout": llm_config.timeout,
+        "client": chroma_client,
+        "collection_metadata": {EMBEDDING_MODEL_METADATA_KEY: embedding_config.model},
         "embedding_function": TeiEmbeddingFunction(embedding_config),
         # SQL 方言 — 由适配器决定，影响 LLM 生成 SQL 的语法风格
         "dialect": adapter.dialect,
@@ -213,7 +207,6 @@ def create_vanna(config: Optional[AppConfig] = None) -> VannaBase:
 
     # 4. 创建 Vanna 实例
     vn = MultiDbVanna(config=vanna_config)
-    stamp_training_collections(vn, embedding_config.model)
 
     # 5. 动态注入 run_sql 函数
     vn.run_sql = adapter.run_sql_func

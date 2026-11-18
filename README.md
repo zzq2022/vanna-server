@@ -34,8 +34,8 @@
 - **自然语言问数**：用户用自然语言提问，系统自动生成 SQL、执行查询并返回结果
 - **RAG 训练**：通过 DDL、文档和 SQL 示例训练，持续提升 SQL 生成质量
 - **检索增强**：`ask` 和 `generate_sql` 内部使用三路并发召回；可选接入 Rerank API 对 DDL 和文档进行二阶段精排，失败时自动回退原始召回
-- **多数据库支持**：MySQL、PostgreSQL、达梦（DM）、SQLite、SQL Server 五种主流数据库
-- **标准化接口**：通过 MCP 协议暴露 9 个工具，任何兼容 MCP 规范的客户端均可一键接入
+- **多数据库支持**：MySQL、PostgreSQL、达梦（DM）、SQLite、SQL Server、Oracle
+- **标准化接口**：通过 MCP 协议暴露 8 个工具，任何兼容 MCP 规范的客户端均可一键接入
 
 ### 架构概览
 
@@ -50,7 +50,7 @@
 │                  Vanna MCP Server (:8000)                     │
 │  ┌──────────┐  ┌──────────────┐  ┌──────────────────────┐   │
 │  │ Starlette │  │  FastMCP     │  │  Vanna Instance      │   │
-│  │ ASGI App  │──│  (9 Tools)   │──│  (ChromaDB + LLM)   │   │
+│  │ ASGI App  │──│  (8 Tools)   │──│  (ChromaDB + LLM)   │   │
 │  │ + CORS    │  │  + 1 Resource│  │  MultiDbVanna       │   │
 │  └──────────┘  └──────────────┘  └──────────┬───────────┘   │
 │                                              │               │
@@ -74,14 +74,19 @@
 
 ```
 vanna-mcp-server/
-├── server.py              # MCP Server 主入口（FastMCP + Starlette ASGI）
-├── web_server.py          # Vanna 内置 Web UI 可视化问数服务
-├── vanna_instance.py      # Vanna 实例初始化（多数据库动态注入）
-├── retrieval_service.py   # 内部三路召回与可选 Rerank 服务
-├── database_adapter.py    # 多数据库适配器工厂（MySQL/PG/达梦/SQLite/SQLServer）
-├── config.py              # 配置管理（基于 .env 与进程环境变量的类型化配置）
+├── app/                   # 运行时代码，镜像内整目录复制到 /app
+│   ├── server.py          # MCP Server 主入口（FastMCP + Starlette ASGI）
+│   ├── web_server.py      # Vanna 内置 Web UI 可视化问数服务
+│   ├── vanna_instance.py  # Vanna 实例初始化（多数据库动态注入）
+│   ├── retrieval_service.py
+│   ├── database_adapter.py
+│   ├── embedding.py
+│   ├── schema_ddl.py
+│   ├── train.py           # 训练库初始化
+│   ├── config.py          # 配置管理（基于 .env 与进程环境变量的类型化配置）
+│   └── data/              # 问答样例
 ├── requirements.txt       # Python 依赖
-├── run.sh                 # 启动脚本（含依赖检查和环境变量加载）
+├── run.sh                 # MCP 启动脚本，可用参数覆盖监听配置
 ├── Dockerfile             # Docker 容器化部署文件
 ├── docker-compose.yml     # Docker Compose 编排文件
 ├── .env.example           # 环境变量配置示例
@@ -101,6 +106,7 @@ vanna-mcp-server/
 | 达梦 (DM) | dmPython | 5236 | SYSDBA | DM (Oracle 兼容) |
 | SQLite | sqlite3 (标准库) | 无 | 无 | SQLite |
 | SQL Server | pymssql | 1433 | sa | SQL Server (T-SQL) |
+| Oracle | python-oracledb | 按监听器配置 | 按实际配置 | Oracle |
 
 ### HTTP 传输 (Streamable HTTP)
 
@@ -116,17 +122,17 @@ vanna-mcp-server/
   - **DDL**：表结构定义（CREATE TABLE 语句）
   - **文档**：业务上下文说明
   - **Question-SQL 对**：自然语言问题与对应 SQL 的示例
-- 训练数据按数据库类型自动隔离（`./chromadb_data_{db_type}`），避免不同数据库的 DDL/SQL 互相干扰
+- 训练库由独立 Chroma 服务管理。连接不同业务库时，请分别配置对应的 Chroma 服务和数据目录。
 - 训练数据持久化存储，服务重启后不丢失
 - 支持 `auto_train`：`ask` 工具默认启用自动训练，成功的问数自动加入训练数据
-- 训练库初始化会先清空 `CHROMADB_PATH` 中已有的 DDL、文档和 Question-SQL，再写入当前 MySQL 库的表结构（含 `va_dictionary_tbl` 代码映射）以及 `data/equipment_sql_examples.xlsx`：
+- 训练初始化读取当前 MySQL 库的表结构（含 `va_dictionary_tbl` 代码映射）和 Excel 问答样例。全部写入成功后，才移除被替换的旧数据，包括旧业务文档：
 
 ```bash
-python train.py
-python train.py --excel data/equipment_sql_examples.xlsx
+python app/train.py
+python app/train.py --excel app/data/equipment_sql_examples.xlsx
 ```
 
-宿主机写入 `.env` 里的 `CHROMADB_PATH`。Compose 里的训练库是命名卷 `chromadb_data`，需要在容器内执行同一命令才会写进那一卷。Embedding 服务必须已启动。
+宿主机 `python app/train.py` 通过 `CHROMA_HOST` 和 `CHROMA_PORT` 写入同一服务。Chroma 和 Embedding 都必须已启动。初始化期间暂停其他训练写入，避免并行修改同一训练库。
 
 ### 配置管理
 
@@ -141,7 +147,7 @@ python train.py --excel data/equipment_sql_examples.xlsx
 ### 前置条件
 
 - Python 3.11+
-- 目标数据库（MySQL / PostgreSQL / 达梦 / SQLite / SQL Server）已部署并可访问
+- 目标数据库已部署并可访问
 - OpenAI API Key（或其他兼容 LLM 的 API Key）
 
 ### 安装依赖
@@ -185,33 +191,13 @@ OPENAI_API_KEY=sk-your-api-key
 ### 启动服务
 
 ```bash
-# 方式一：使用启动脚本（推荐，含依赖检查和环境变量加载）
-./run.sh
-# 生产模式（4 worker）
-./run.sh --workers 4
+# 本地运行前，启动 .env 的 CHROMA_HOST / CHROMA_PORT 所指向的 Chroma
+docker compose up -d chroma
 
-# 方式二：直接运行（开发/调试）
-python server.py
-
-# 方式三：使用 uvicorn（生产推荐）
-uvicorn server:app --host 0.0.0.0 --port 8000 --workers 4
-
-# 方式四：Docker 部署（见第 8 章）
-docker-compose up -d
-```
-
-### 接口测试（Mock 模式）
-
-如需在不安装 Vanna 和数据库的情况下测试 MCP 接口：
-
-```bash
-# 设置模拟模式
-export VANNA_MOCK_MODE=1
-
-# 启动服务
-./run.sh
-
-# 所有工具将返回模拟数据，可用于验证 MCP 协议和工具发现
+# 本地运行 MCP，按 .env 配置启动 worker
+python app/server.py
+# Bash 下也可以临时覆盖 worker 数
+bash run.sh --workers 4
 ```
 
 ### 验证服务
@@ -233,17 +219,20 @@ curl http://localhost:8000/vanna/mcp
 
 | 变量名 | 必填 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `DB_TYPE` | ✅ | `mysql` | 数据库类型：`mysql` / `postgresql` / `dm` / `sqlite` / `sqlserver` |
+| `DB_TYPE` | ✅ | `mysql` | 数据库类型：`mysql` / `postgresql` / `dm` / `sqlite` / `sqlserver` / `oracle` |
 | `DB_HOST` | ✅ | `127.0.0.1` | 数据库主机地址 |
-| `DB_PORT` | ✅ | 按类型自动 | 数据库端口（未设置时按 DB_TYPE 自动填充默认端口） |
-| `DB_NAME` | ✅ | - | 数据库名称（达梦中为 schema 名，SQLite 为文件路径） |
+| `DB_PORT` | ✅ | - | 数据库端口；Oracle 填监听端口，SQLite 填 `0` |
+| `DB_NAME` | ✅ | - | 数据库名称（Oracle 为服务名，达梦为 schema 名，SQLite 为文件路径） |
 | `DB_USER` | ✅ | 按类型自动 | 数据库用户名（未设置时按 DB_TYPE 自动填充默认用户） |
 | `DB_PASSWORD` | ✅ | - | 数据库密码 |
 | `LLM_MODEL` | ✅ | `gpt-4` | LLM 模型名称 |
 | `OPENAI_API_KEY` | ✅ | - | OpenAI API Key（或其他兼容 LLM 的 API Key） |
 | `LLM_BASE_URL` | ❌ | - | OpenAI 兼容 API 的 Base URL，留空使用 OpenAI 官方地址。设置后可接入 DeepSeek、智谱、通义千问、Ollama 等任意 OpenAI 兼容模型 |
 | `LLM_TEMPERATURE` | ❌ | `0.7` | LLM 请求温度 |
-| `CHROMADB_PATH` | ❌ | `./chromadb_data` | ChromaDB 持久化存储路径 |
+| `LLM_TIMEOUT` | ❌ | `120` | LLM 连接和读取超时（秒） |
+| `CHROMA_HOST` | ✅ | `127.0.0.1` | Chroma HTTP 服务地址；Compose 容器内使用 `chroma` |
+| `CHROMA_PORT` | ✅ | `8003` | Chroma 服务端口 |
+| `CHROMA_DATA_PATH` | Compose 必填 | `./chromadb_data` | Chroma 服务在宿主机的持久化目录 |
 | `EMBEDDING_BASE_URL` | ✅ | `http://127.0.0.1:8001` | TEI Embedding 地址。容器内环回地址会改写为 `host.docker.internal` |
 | `EMBEDDING_MODEL` | ✅ | `BAAI/bge-large-zh-v1.5` | 训练库所属的 Embedding 模型 |
 | `EMBEDDING_QUERY_INSTRUCTION` | ✅ | `为这个句子生成表示以用于检索相关文章：` | 只加在问句 Embedding 上的检索指令 |
@@ -252,17 +241,15 @@ curl http://localhost:8000/vanna/mcp
 | `RERANK_ENABLED` | ✅ | `true` | 是否启用外部 Rerank 二阶段精排 |
 | `RERANK_BASE_URL` | ✅ | `http://127.0.0.1:8002` | TEI Rerank 地址。容器内环回地址会改写为 `host.docker.internal` |
 | `RERANK_API_KEY` | ✅ | 空 | Rerank API Key。TEI 不需要密钥，留空即可 |
-| `RERANK_MODEL` | ✅ | `BAAI/bge-reranker-v2-m3` | Rerank 模型名称 |
 | `RERANK_TIMEOUT` | ❌ | `15` | Rerank 请求超时时间（秒） |
 | `RERANK_MAX_RESULTS` | ❌ | `10` | Rerank 返回的最大上下文数量 |
 | `MCP_HOST` | ❌ | `0.0.0.0` | MCP 服务监听地址 |
-| `MCP_PORT` | ❌ | `8000` | MCP 服务监听端口 |
-| `MCP_TRANSPORT` | ❌ | `streamable-http` | MCP 传输协议类型 |
+| `MCP_PORT` | ✅ | `8000` | MCP 服务监听端口，Compose 使用同一端口映射 |
+| `WEB_PORT` | Web 必填 | `8084` | Web 服务监听端口，Compose 使用同一端口映射 |
 | `MCP_STATELESS` | ❌ | `true` | MCP 无状态模式 |
 | `MCP_JSON_RESPONSE` | ❌ | `true` | MCP JSON 响应格式 |
 | `MCP_MAX_REQUEST_BODY_SIZE` | ❌ | `8388608` | MCP 最大请求体大小（字节） |
 | `MCP_WORKERS` | ❌ | `1` | uvicorn worker 数量 |
-| `VANNA_MOCK_MODE` | ❌ | `0` | 模拟模式（`1` 启用，不初始化 Vanna 实例） |
 
 ### 4.2 MCP Server 配置项
 
@@ -354,15 +341,27 @@ DB_PASSWORD=your_password
 
 > **注意**：SQL Server 使用 T-SQL 方言，与 PostgreSQL 有显著差异（使用 `TOP N` 分页、`GETDATE()` 获取时间、`ISNULL()` 空值处理、`[]` 标识符引用等）。pymssql 是纯 Python 驱动，无需安装 ODBC Driver，Dockerfile 无需修改。Vanna 的 `dialect` 会自动设为 `"SQL Server"`，LLM 生成 SQL 时会参考此方言。
 
-### 5.6 数据库连接参数汇总
+### 5.6 Oracle
 
-| 参数 | MySQL | PostgreSQL | 达梦 | SQLite | SQL Server |
-|------|-------|-----------|------|--------|------------|
-| 默认端口 | 3306 | 5432 | 5236 | 无 | 1433 |
-| 默认用户 | root | postgres | SYSDBA | 无 | sa |
-| Python 驱动 | PyMySQL | psycopg2 | dmPython | sqlite3 (标准库) | pymssql |
-| PyPI 安装 | ✅ | ✅ | ✅ | ✅ (标准库) | ✅ |
-| SQL 方言 | MySQL | PostgreSQL | DM (Oracle 兼容) | SQLite | SQL Server (T-SQL) |
+```dotenv
+DB_TYPE=oracle
+DB_HOST=oracle.example.internal
+DB_PORT=1521
+DB_NAME=your_service_name
+DB_USER=your_user
+DB_PASSWORD=your_password
+```
+
+`DB_NAME` 填 Oracle 服务名（`SERVICE_NAME`），`DB_PORT` 填实际监听端口。适配器通过 `python-oracledb` 的 Thin 模式连接，并将 `Oracle` 方言传给 SQL 生成流程。Oracle 的表结构和问答示例可以通过现有训练入口录入；`app/train.py` 的批量初始化仍只读取 MySQL。
+
+### 5.7 数据库连接参数汇总
+
+| 参数 | MySQL | PostgreSQL | 达梦 | SQLite | SQL Server | Oracle |
+|------|-------|-----------|------|--------|------------|--------|
+| 默认端口 | 3306 | 5432 | 5236 | 无 | 1433 | 按监听器配置 |
+| 默认用户 | root | postgres | SYSDBA | 无 | sa | 按实际配置 |
+| Python 驱动 | PyMySQL | psycopg2 | dmPython | sqlite3 (标准库) | pymssql | python-oracledb |
+| SQL 方言 | MySQL | PostgreSQL | DM (Oracle 兼容) | SQLite | SQL Server (T-SQL) | Oracle |
 
 ---
 
@@ -442,17 +441,7 @@ Vanna MCP Server 暴露 9 个 MCP 工具，覆盖问数、训练和管理全部�
 
 **返回值**：JSON 格式的训练数据列表
 
-### 6.8 `remove_training_data` — 删除训练数据
-
-根据 ID 删除指定的训练数据。
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `id` | string | ✅ | 训练数据 ID（如 `abc123-sql`） |
-
-**返回值**：`"true"` 或 `"false"`
-
-### 6.9 `generate_question` — 从 SQL 生成问题
+### 6.8 `generate_question` — 从 SQL 生成问题
 
 根据 SQL 查询语句反推自然语言问题（用于自动生成训练数据）。
 
@@ -464,7 +453,7 @@ Vanna MCP Server 暴露 9 个 MCP 工具，覆盖问数、训练和管理全部�
 
 ### MCP 资源
 
-除 9 个工具外，还暴露 1 个 MCP 资源：
+除 8 个工具外，还暴露 1 个 MCP 资源：
 
 | 资源 URI | 说明 |
 |----------|------|
@@ -551,7 +540,6 @@ mcp_servers:
         - train_ddl
         - train_documentation
         - get_training_data
-        - remove_training_data
         - generate_question
 ```
 
@@ -568,7 +556,7 @@ mcp_servers:
    # - Dockerfile
    # - docker-compose.yml
    # - .env
-   # - server.py, vanna_instance.py, config.py, database_adapter.py, run.sh
+   # - app/（运行时代码）, run.sh
    # - requirements.txt
 
    cp .env.example .env
@@ -583,7 +571,7 @@ mcp_servers:
 
    # 服务列表：
    # - MCP 服务端点: http://localhost:8000/vanna/mcp (供 Agent 调用)
-   # - Vanna Web 界面: http://localhost:8084 (供人工在浏览器问数与训练)
+   # - Vanna Web 界面: http://localhost:8084/vanna/ (供人工在浏览器问数与训练)
 
    # 也可单独启动指定服务：
    # docker-compose up -d vanna-mcp  # 仅启动 MCP
@@ -604,37 +592,17 @@ mcp_servers:
 
 4. **数据持久化与知识库共享**
 
-   两个服务通过命名卷 `chromadb_data` 共享同一个向量知识库。在 Web 界面上传或训练的 DDL、业务文档、Q-SQL 问答对，MCP Agent 客户端会实时生效调用。容器重启或重建后数据均完整保留。
+   只有 `chroma` 容器挂载 `CHROMA_DATA_PATH`。MCP 和 Web 都通过 HTTP 读写 Chroma，录入成功后另一入口可以立即检索。宿主机运行训练脚本可通过发布到环回地址的 `CHROMA_PORT` 连接。
 
-### 8.2 使用 Docker 命令
+   首次启动前，创建 `CHROMA_DATA_PATH` 指定的目录，并确保容器用户（UID 1000）可写。升级已有部署时，先停掉仍直接打开训练目录的旧 MCP、Web 和训练脚本；把 `.env` 的 Chroma 配置更新为上述三个变量，`CHROMA_DATA_PATH` 指向原训练目录，再运行 `docker compose up -d --build`。已有向量库须使用当前 Embedding 模型。
 
-```bash
-# 构建镜像
-docker build -t vanna-mcp-server .
-
-# 运行容器
-docker run -d \
-  --name vanna-mcp-server \
-  -p 8000:8000 \
-  --env-file .env \
-  -v vanna_chromadb_data:/app/chromadb_data \
-  --restart unless-stopped \
-  vanna-mcp-server
-
-# 查看日志
-docker logs -f vanna-mcp-server
-
-# 进入容器
-docker exec -it vanna-mcp-server bash
-```
-
-### 8.3 生产部署建议
+### 8.2 生产部署建议
 
 - 使用 `--workers 4` 多 worker 部署提高并发能力
 - 配置反向代理（nginx）做负载均衡和 TLS 终结
 - 已配置 `stateless_http=True` 和 `json_response=True`，支持水平扩展
 - 监控容器资源使用，适当调整 `deploy.resources` 限制
-- 定期备份 `chromadb_data` 数据卷
+- 停止 Chroma 后，备份 `CHROMA_DATA_PATH` 指定的目录
 - CORS 已配置为 `allow_origins=["*"]`，生产环境应限制为具体域名
 
 ---
@@ -791,15 +759,14 @@ DB_TYPE=postgresql # 切换到 PostgreSQL
 DB_TYPE=dm         # 切换到达梦
 DB_TYPE=sqlite     # 切换到 SQLite
 DB_TYPE=sqlserver  # 切换到 SQL Server
+DB_TYPE=oracle     # 切换到 Oracle
 ```
 
-未显式设置 `DB_PORT` 和 `DB_USER` 时，系统会根据 `DB_TYPE` 自动填充对应默认值。ChromaDB 训练数据也会按数据库类型自动隔离（`./chromadb_data_{db_type}`）。
+同时更新 `.env` 中的数据库连接信息。切换到另一套业务库时，使用对应的 Chroma 训练库，避免召回原数据库的表与 SQL 示例。
 
 ### Q2: ChromaDB 训练数据存储在哪里？
 
-- **显式设置 `CHROMADB_PATH`**：存储在指定路径
-- **未设置 `CHROMADB_PATH`**：自动按数据库类型隔离，路径为 `./chromadb_data_{db_type}`（如 `./chromadb_data_mysql`）
-- Docker 部署时使用命名卷 `chromadb_data` 持久化
+Compose 仅将 `CHROMA_DATA_PATH` 指定的宿主机目录挂载给 Chroma 服务。MCP、Web 和训练脚本通过 HTTP 访问。
 
 训练数据包含三种类型：DDL 语句、业务文档、Question-SQL 示例对。
 
@@ -825,29 +792,11 @@ curl.exe -I http://127.0.0.1:8000/vanna/mcp
 
 或在任一 MCP 客户端（如 Cursor、Claude Desktop、Cline）中配置该端点并查看工具列表是否出现 `ask`、`generate_sql` 等 9 个工具。
 
-### Q6: 如何不安装 Vanna 和数据库进行接口测试？
+### Q6: 如何备份训练数据？
 
-设置 `VANNA_MOCK_MODE=1` 环境变量后启动服务，所有工具将返回模拟数据：
+停止 Chroma 服务后，备份 `CHROMA_DATA_PATH` 指定的目录。备份完成后再启动服务。
 
-```bash
-export VANNA_MOCK_MODE=1
-./run.sh
-```
-
-适用于验证 MCP 协议交互和客户端集成。
-
-### Q7: 如何备份训练数据？
-
-```bash
-# Docker 环境
-docker run --rm -v vanna-mcp-server_chromadb_data:/data -v $(pwd):/backup alpine \
-  tar czf /backup/chromadb_backup.tar.gz -C /data .
-
-# 直接部署
-tar czf chromadb_backup.tar.gz chromadb_data*/
-```
-
-### Q8: 达梦数据库的 SQL 方言有什么不同？
+### Q7: 达梦数据库的 SQL 方言有什么不同？
 
 达梦数据库使用 Oracle 兼容 SQL 方言，与 PostgreSQL 有以下主要区别：
 - 使用 `DUAL` 伪表（Oracle 风格）
@@ -938,7 +887,7 @@ LLM_BASE_URL=http://localhost:11434/v1
 ### 11.4 注意事项
 
 1. **向后兼容**：不设置 `LLM_BASE_URL` 时，行为与之前完全一致，默认连接 OpenAI 官方 API
-2. **Embedding 不受影响**：本项目使用 ChromaDB 内置的本地 Embedding 模型，`base_url` 仅影响 LLM 对话，不影响向量检索
+2. **Embedding 独立配置**：`LLM_BASE_URL` 只影响 LLM 请求；向量检索使用 `EMBEDDING_BASE_URL` 指定的 TEI 服务。
 3. **模型兼容性**：所选模型需支持 OpenAI Chat Completions API 格式（`/v1/chat/completions`）
 4. **Docker 部署**：在 `docker-compose.yml` 中通过 `LLM_BASE_URL: ${LLM_BASE_URL:-}` 传递，在 `.env` 中设置即可
 

@@ -177,7 +177,7 @@ Expected: FAIL because `MultiDbVanna` has no delegation method.
 
 - [ ] **Step 3: Add `RetrievalConfig` and environment loading**
 
-Use defaults `enabled=True`, `rerank_enabled=False`, `rerank_timeout=15`, `max_results=10`. Read `RETRIEVAL_ENABLED`, `RERANK_ENABLED`, `RERANK_BASE_URL`, `RERANK_API_KEY`, `RERANK_MODEL`, `RERANK_TIMEOUT`, and `RERANK_MAX_RESULTS` without logging secret values.
+Use defaults `enabled=True`, `rerank_enabled=False`, `rerank_timeout=15`, `max_results=10`. Read `RETRIEVAL_ENABLED`, `RERANK_ENABLED`, `RERANK_BASE_URL`, `RERANK_API_KEY`, `RERANK_TIMEOUT`, and `RERANK_MAX_RESULTS` without logging secret values.
 
 - [ ] **Step 4: Attach the service after Vanna construction**
 

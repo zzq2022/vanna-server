@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -13,6 +14,18 @@ from config import DEFAULT_RERANK_TIMEOUT, DEFAULT_RETRIEVAL_MAX_RESULTS, Retrie
 logger = logging.getLogger(__name__)
 
 DEFAULT_RETRIEVAL_WORKERS = 3
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_CLOSE = re.compile(r"</think>", re.IGNORECASE)
+_THINK_UNCLOSED = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+
+
+def strip_model_thinking(text: str) -> str:
+    """去掉模型回答里的推理段，只留下给 SQL 与问数正文（支持已闭合和未闭合截断的 think 块）。"""
+    if not text:
+        return text
+    cleaned = _THINK_BLOCK.sub("", text)
+    cleaned = _THINK_CLOSE.split(cleaned)[-1].strip()
+    return _THINK_UNCLOSED.sub("", cleaned).strip()
 
 
 class RetrievalService:
@@ -35,7 +48,6 @@ class RetrievalService:
         self.enabled = bool(cfg.get("enabled", True))
         self.rerank_url = str(cfg.get("rerank_base_url", "")).rstrip("/")
         self.rerank_api_key = str(cfg.get("rerank_api_key", ""))
-        self.rerank_model = str(cfg.get("rerank_model", ""))
         self.rerank_enabled = bool(cfg.get("rerank_enabled", False))
         self.rerank_timeout = float(cfg.get("rerank_timeout", DEFAULT_RERANK_TIMEOUT))
         self.max_results = int(cfg.get("max_results", DEFAULT_RETRIEVAL_MAX_RESULTS))
@@ -242,7 +254,7 @@ class RetrievalService:
             doc_list=context["doc_list"],
             **kwargs,
         )
-        llm_response = self.vn.submit_prompt(prompt, **kwargs)
+        llm_response = strip_model_thinking(self.vn.submit_prompt(prompt, **kwargs))
         if "intermediate_sql" in (llm_response or ""):
             if not allow_llm_to_see_data:
                 return (
@@ -266,7 +278,7 @@ class RetrievalService:
                     ],
                     **kwargs,
                 )
-                llm_response = self.vn.submit_prompt(prompt, **kwargs)
+                llm_response = strip_model_thinking(self.vn.submit_prompt(prompt, **kwargs))
             except Exception as exc:
                 return f"Error running intermediate SQL: {exc}"
 

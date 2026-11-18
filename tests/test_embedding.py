@@ -10,7 +10,6 @@ from embedding import (
     EMBEDDING_MODEL_METADATA_KEY,
     TeiEmbeddingFunction,
     discard_incompatible_training_collections,
-    stamp_training_collections,
 )
 
 
@@ -77,7 +76,7 @@ class TrainingStoreTests(unittest.TestCase):
             try:
                 client.get_or_create_collection("sql")
                 discard_incompatible_training_collections(
-                    path, "BAAI/bge-large-zh-v1.5"
+                    client, "BAAI/bge-large-zh-v1.5"
                 )
                 names = [collection.name for collection in client.list_collections()]
             finally:
@@ -100,34 +99,22 @@ class TrainingStoreTests(unittest.TestCase):
 
                 with self.assertRaises(ConfigurationError):
                     discard_incompatible_training_collections(
-                        path, "BAAI/bge-large-zh-v1.5"
+                        client, "BAAI/bge-large-zh-v1.5"
                     )
             finally:
                 _close_client(client)
 
-    def test_stamp_records_the_embedding_model(self):
+    def test_collection_with_matching_embedding_model_is_preserved(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as path:
             client = chromadb.PersistentClient(
                 path=path, settings=Settings(anonymized_telemetry=False)
             )
             try:
-                client.get_or_create_collection("sql")
-                client.get_or_create_collection("ddl")
-                client.get_or_create_collection("documentation")
-                vanna = Mock(
-                    sql_collection=client.get_collection("sql"),
-                    ddl_collection=client.get_collection("ddl"),
-                    documentation_collection=client.get_collection("documentation"),
-                )
-
-                stamp_training_collections(vanna, "BAAI/bge-large-zh-v1.5")
-
-                self.assertEqual(
-                    client.get_collection("sql").metadata[EMBEDDING_MODEL_METADATA_KEY],
-                    "BAAI/bge-large-zh-v1.5",
+                client.get_or_create_collection(
+                    "sql", metadata={EMBEDDING_MODEL_METADATA_KEY: "BAAI/bge-large-zh-v1.5"}
                 )
                 discard_incompatible_training_collections(
-                    path, "BAAI/bge-large-zh-v1.5"
+                    client, "BAAI/bge-large-zh-v1.5"
                 )
                 names = [collection.name for collection in client.list_collections()]
             finally:

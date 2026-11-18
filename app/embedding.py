@@ -6,10 +6,8 @@ import logging
 from typing import Any, Sequence
 from urllib.parse import urljoin
 
-import chromadb
 import requests
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
-from chromadb.config import Settings
 
 from config import ConfigurationError, EmbeddingConfig
 
@@ -78,30 +76,20 @@ class TeiEmbeddingFunction(EmbeddingFunction[Documents]):
         return _parse_embeddings(response.json(), len(texts))
 
 
-def discard_incompatible_training_collections(path: str, model: str) -> None:
+def discard_incompatible_training_collections(client: Any, model: str) -> None:
     """Drop empty collections from another Embedding model.
 
     A non-empty collection recorded under a different model, or with no model
     marker, stops startup. Those vectors cannot be queried by the current model.
     """
-    client = chromadb.PersistentClient(
-        path=path, settings=Settings(anonymized_telemetry=False)
-    )
-    try:
-        _discard_incompatible_collections(client, model)
-    finally:
-        client.close()
-
-
-def _discard_incompatible_collections(client: Any, model: str) -> None:
     for collection in client.list_collections():
-        name = _collection_name(collection)
+        name = collection.name
         if name not in TRAINING_COLLECTIONS:
             continue
         recorded = _recorded_model(collection)
         if recorded == model:
             continue
-        if _collection_count(collection) == 0:
+        if collection.count() == 0:
             logger.info(
                 "Discarding empty training collection %s recorded for %s",
                 name,
@@ -114,14 +102,6 @@ def _discard_incompatible_collections(client: Any, model: str) -> None:
             f"{recorded or 'unknown'} and already contains vectors. "
             f"Discard that store before using {model}."
         )
-
-
-def stamp_training_collections(vanna_instance: Any, model: str) -> None:
-    """Record the Embedding model on the three training collections."""
-    metadata = {EMBEDDING_MODEL_METADATA_KEY: model}
-    for name in TRAINING_COLLECTIONS:
-        collection = _vanna_collection(vanna_instance, name)
-        collection.modify(metadata=metadata)
 
 
 def _service_endpoint(base_url: str, route: str) -> str:
@@ -143,25 +123,10 @@ def _parse_embeddings(payload: Any, expected: int) -> Embeddings:
     return vectors
 
 
-def _collection_name(collection: Any) -> str:
-    name = getattr(collection, "name", None)
-    if isinstance(name, str):
-        return name
-    if isinstance(collection, str):
-        return collection
-    raise RuntimeError("Chroma collection listing did not include a name")
-
-
 def _recorded_model(collection: Any) -> str:
     metadata = getattr(collection, "metadata", None) or {}
     recorded = metadata.get(EMBEDDING_MODEL_METADATA_KEY, "")
     return str(recorded) if recorded else ""
-
-
-def _collection_count(collection: Any) -> int:
-    if hasattr(collection, "count"):
-        return int(collection.count())
-    return 0
 
 
 def _vanna_collection(vanna_instance: Any, name: str) -> Any:

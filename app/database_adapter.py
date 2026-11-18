@@ -2,7 +2,7 @@
 多数据库适配器工厂模块。
 
 提供统一的 ``run_sql`` 接口，支持 MySQL、PostgreSQL、
-达梦（DM Oracle 兼容）、SQLite、SQL Server 五种数据库后端。
+达梦、SQLite、SQL Server 和 Oracle。
 
 采用工厂模式 + 策略模式：``DatabaseAdapterFactory.create(db_type, config)``
 根据数据库类型动态创建适配器，每个适配器封装各自的连接逻辑和方言信息。
@@ -127,6 +127,7 @@ class DatabaseAdapterFactory:
         - ``dm``: 达梦数据库，使用 dmPython 驱动（Oracle 兼容方言）
         - ``sqlite``: SQLite，使用 Python 标准库 sqlite3 模块（无需额外驱动）
         - ``sqlserver``: SQL Server，使用 pymssql 驱动（纯 Python，无需 ODBC）
+        - ``oracle``: Oracle，使用 python-oracledb Thin 驱动
     """
 
     # 数据库类型 → 默认端口映射
@@ -144,11 +145,11 @@ class DatabaseAdapterFactory:
 
         Args:
             db_type: 数据库类型（不区分大小写），
-                可选值: mysql / postgresql / dm / sqlite / sqlserver。
+                可选值: mysql / postgresql / dm / sqlite / sqlserver / oracle。
             config: 连接配置字典，必须包含以下键:
                 - ``host``: 主机地址（SQLite 不需要）
                 - ``port``: 端口号（可由工厂补全默认值，SQLite 无端口）
-                - ``database``: 数据库名（SQLite 中为文件路径）
+                - ``database``: 数据库名（SQLite 为文件路径，Oracle 为服务名）
                 - ``user``: 用户名（SQLite 不需要）
                 - ``password``: 密码（SQLite 不需要）
 
@@ -165,6 +166,7 @@ class DatabaseAdapterFactory:
             "dm": DatabaseAdapterFactory._create_dm,
             "sqlite": DatabaseAdapterFactory._create_sqlite,
             "sqlserver": DatabaseAdapterFactory._create_sqlserver,
+            "oracle": DatabaseAdapterFactory._create_oracle,
         }
 
         creator = creators.get(db_type_lower)
@@ -175,11 +177,8 @@ class DatabaseAdapterFactory:
                 f"支持的类型: {supported}"
             )
 
-        # 补全默认端口
-        if not config.get("port"):
-            config["port"] = DatabaseAdapterFactory.DEFAULT_PORTS.get(
-                db_type_lower, 5432
-            )
+        if db_type_lower in DatabaseAdapterFactory.DEFAULT_PORTS and not config.get("port"):
+            config = {**config, "port": DatabaseAdapterFactory.DEFAULT_PORTS[db_type_lower]}
 
         logger.info(
             "创建数据库适配器: type=%s, host=%s, port=%s, database=%s",
@@ -524,3 +523,31 @@ class DatabaseAdapterFactory:
                 _safe_close(cursor, conn)
 
         return DatabaseAdapter(run_sql_func=run_sql, dialect="SQL Server")
+
+    @staticmethod
+    def _create_oracle(config: dict) -> DatabaseAdapter:
+        """通过服务名连接 Oracle，使用驱动提供的结果集元数据。"""
+        import oracledb
+
+        def run_sql(sql: str) -> pd.DataFrame:
+            conn = None
+            cursor = None
+            try:
+                conn = oracledb.connect(
+                    host=config["host"],
+                    port=int(config["port"]),
+                    service_name=config["database"],
+                    user=config["user"],
+                    password=config["password"],
+                )
+                cursor = conn.cursor()
+                cursor.execute(sql.strip().removesuffix(";"), fetch_lobs=False)
+                if cursor.description is not None:
+                    columns = [column[0] for column in cursor.description]
+                    return pd.DataFrame.from_records(cursor.fetchall(), columns=columns)
+                conn.commit()
+                return pd.DataFrame({"rows_affected": [cursor.rowcount]})
+            finally:
+                _safe_close(cursor, conn)
+
+        return DatabaseAdapter(run_sql_func=run_sql, dialect="Oracle")

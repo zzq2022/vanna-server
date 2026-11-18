@@ -1,6 +1,6 @@
 # ============================================================
 # Vanna MCP Server — Dockerfile
-# 多数据库智能问数 MCP 服务（MySQL / PostgreSQL / 达梦 / SQLite / SQL Server）
+# 多数据库智能问数 MCP 服务
 # ============================================================
 
 FROM python:3.12-slim
@@ -36,24 +36,13 @@ RUN pip install -r requirements.txt
 # ============================================================
 # 复制项目源码
 # ============================================================
-COPY server.py vanna_instance.py config.py database_adapter.py retrieval_service.py embedding.py schema_ddl.py train.py web_server.py ./
-COPY data ./data
-COPY run.sh ./
-
-# 设置启动脚本权限
-RUN chmod +x run.sh
+COPY app/ /app/
 
 # 创建非 root 用户（安全最佳实践）
-RUN useradd -m -u 1000 vanna && mkdir -p /app/chromadb_data && chown -R vanna:vanna /app
+RUN useradd -m -u 1000 vanna && chown -R vanna:vanna /app
 USER vanna
 
-# 暴露服务端口：8000 (MCP Server), 8084 (Vanna Web UI)
-EXPOSE 8000 8084
-
-# 健康检查 — 通过 MCP 标准 ping 请求检测服务是否正常运行
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 --start-period=15s \
-    CMD curl -f -s -X POST http://localhost:8000/vanna/mcp -H "Content-Type: application/json" -H "Accept: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' || exit 1
+    CMD curl -fsS -X POST "http://127.0.0.1:${MCP_PORT}/vanna/mcp" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'
 
-# 启动命令 — 使用 uvicorn 多 worker 部署
-# server:app 指向 server.py 文件中的 app 变量（Starlette ASGI 应用）
-CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+CMD ["python", "server.py"]

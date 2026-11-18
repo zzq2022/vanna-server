@@ -1,10 +1,10 @@
-"""清空训练库，并用当前 MySQL 库的 DDL 与问答样例重新写入。
+"""用当前 MySQL 库的 DDL 与问答样例重建训练库。
 
 用法:
-    python train.py
-    python train.py --excel data/equipment_sql_examples.xlsx
+    python app/train.py
+    python app/train.py --excel app/data/equipment_sql_examples.xlsx
 
-写入走 ``create_vanna``，Embedding 与 Chroma 路径都来自现有配置。
+写入走 ``create_vanna``，Embedding 与 Chroma 连接都来自现有配置。
 """
 
 from __future__ import annotations
@@ -67,53 +67,63 @@ def question_sql_pairs(path: Path) -> list[tuple[str, str]]:
     return pairs
 
 
-def clear_training_store(vanna_instance: Any) -> int:
-    """删掉三条训练集合里的向量，保留集合和 Embedding 模型标记。"""
-    removed = 0
-    for name in TRAINING_COLLECTIONS:
-        collection = _vanna_collection(vanna_instance, name)
-        payload = collection.get() or {}
-        ids = list(payload.get("ids") or [])
-        if ids:
-            collection.delete(ids=ids)
-            removed += len(ids)
-    logger.info("训练库已清空，删除 %s 条向量。", removed)
-    return removed
-
-
 def initialize_training(
     vanna_instance: Any,
     workbook: Optional[Path] = None,
     *,
     workbook_required: bool = False,
 ) -> dict[str, int]:
-    """清空后写入 DDL 与 Question-SQL。字典表不单独成条。"""
+    """写入 DDL 与 Question-SQL 成功后再移除旧条目。"""
     if getattr(vanna_instance, "dialect", "") != MYSQL_DIALECT:
         raise ConfigurationError("训练初始化只读取 MySQL 的表结构和字典表")
 
-    removed = clear_training_store(vanna_instance)
     ddls = mysql_table_ddls(vanna_instance.run_sql)
-    for ddl in ddls:
-        vanna_instance.train(ddl=ddl)
-    logger.info("DDL 训练完成，共 %s 张表。", len(ddls))
-
+    if not ddls:
+        raise ConfigurationError("未读取到可用于训练的 MySQL 表结构")
     path = DEFAULT_QA_WORKBOOK if workbook is None else workbook
-    if not path.is_file():
+    if path.is_file():
+        pairs = question_sql_pairs(path)
+    else:
         if workbook_required:
             raise FileNotFoundError(path)
         logger.warning("问答样例不存在，跳过 Question-SQL 训练: %s", path)
-        return {"removed": removed, "ddl": len(ddls), "question_sql": 0}
+        pairs = []
 
-    pairs = question_sql_pairs(path)
-    for question, sql in pairs:
-        vanna_instance.train(question=question, sql=sql)
-    logger.info("Question-SQL 训练完成，共 %s 条，来源 %s。", len(pairs), path)
+    collections = {
+        name: _vanna_collection(vanna_instance, name) for name in TRAINING_COLLECTIONS
+    }
+    previous = {
+        name: set(collection.get(include=[])["ids"])
+        for name, collection in collections.items()
+    }
+    written: dict[str, set[str]] = {name: set() for name in collections}
+    try:
+        for ddl in ddls:
+            written["ddl"].add(vanna_instance.train(ddl=ddl))
+        for question, sql in pairs:
+            written["sql"].add(vanna_instance.train(question=question, sql=sql))
+    except Exception:
+        for name, collection in collections.items():
+            new_ids = written[name] - previous[name]
+            if new_ids:
+                try:
+                    collection.delete(ids=sorted(new_ids))
+                except Exception:
+                    logger.exception("未能回滚 %s 集合的新条目", name)
+        raise
+
+    removed = 0
+    for name, collection in collections.items():
+        stale_ids = previous[name] - written[name]
+        if stale_ids:
+            collection.delete(ids=sorted(stale_ids))
+            removed += len(stale_ids)
     return {"removed": removed, "ddl": len(ddls), "question_sql": len(pairs)}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="清空训练库，并写入当前 MySQL 库的 DDL 与问答样例"
+        description="用当前 MySQL 库的 DDL 与问答样例重建训练库"
     )
     parser.add_argument(
         "--excel",
@@ -136,7 +146,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         workbook_required=workbook is not None,
     )
     logger.info(
-        "训练初始化完成: 清空 %s 条，DDL %s 张，Question-SQL %s 条。",
+        "训练初始化完成: 移除 %s 条旧记录，DDL %s 张，Question-SQL %s 条。",
         summary["removed"],
         summary["ddl"],
         summary["question_sql"],

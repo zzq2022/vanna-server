@@ -15,7 +15,7 @@ Vanna MCP Server — 基于 FastMCP 的智能问数 MCP 服务
     │  │  │  Mount("/vanna") → mcp.streamable_http   │  │  │
     │  │  │  ┌────────────────────────────────────┐  │  │  │
     │  │  │  │  FastMCP("VannaMCP")              │  │  │  │
-    │  │  │  │  ├── 9 个 @mcp.tool()             │  │  │  │
+    │  │  │  │  ├── 8 个 @mcp.tool()             │  │  │  │
     │  │  │  │  ├── 1 个 @mcp.resource()         │  │  │  │
     │  │  │  │  └── stateless_http + json_resp   │  │  │  │
     │  │  │  └────────────────────────────────────┘  │  │  │
@@ -37,9 +37,6 @@ MCP 端点: http://<host>:<port>/vanna/mcp
     - uvicorn (ASGI 服务器)
     - vanna (Vanna NL2SQL 库)
     - pandas (数据处理)
-    - vanna_instance.py (backend-dev-1 提供, 导出 create_vanna())
-    - database_adapter.py (backend-dev-1 提供, 导出 DatabaseAdapterFactory)
-    - config.py (backend-dev-1 提供, 配置管理: AppConfig / get_config())
 
 配置:
     所有 MCP Server 配置 (host/port/stateless/json_response/max_request_body_size)
@@ -54,10 +51,12 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
 import sys
 import traceback
 from typing import Any, Optional
+
+from config import get_config
+from vanna_instance import create_vanna
 
 # ============================================================================
 # 日志配置
@@ -76,102 +75,6 @@ if not logger.handlers:
     logger.addHandler(_handler)
 
 logger.info("Initializing Vanna MCP Server...")
-
-# ============================================================================
-# Vanna 实例导入
-# ============================================================================
-# 从 backend-dev-1 的 vanna_instance.py 导入 create_vanna()
-# 该函数负责:
-#   1. 创建 ChromaDB_VectorStore + OpenAI_Chat 混合 Vanna 实例
-#   2. 通过 DatabaseAdapterFactory 动态注入 run_sql 函数
-#   3. 配置 LLM (模型、API Key)
-#   4. 连接目标数据库 (瀚高/PostgreSQL/MySQL/达梦)
-#
-# 如果 backend-dev-1 尚未交付 vanna_instance.py, 此导入会失败。
-# 可设置 VANNA_MOCK_MODE=1 以使用模拟实例进行接口测试。
-VANNA_MOCK_MODE = os.getenv("VANNA_MOCK_MODE", "0") == "1"
-
-if not VANNA_MOCK_MODE:
-    try:
-        from vanna_instance import create_vanna
-        from config import get_config, AppConfig
-        logger.info("Successfully imported create_vanna and config from backend-dev-1 modules")
-    except ImportError as e:
-        logger.error(
-            "Failed to import backend-dev-1 modules: %s. "
-            "Set VANNA_MOCK_MODE=1 for interface testing without Vanna.",
-            e,
-        )
-        raise
-else:
-    logger.warning("VANNA_MOCK_MODE=1 — using mock Vanna instance for testing")
-
-    def create_vanna():  # type: ignore[no-redef]
-        """Mock Vanna instance for interface testing."""
-        import types
-
-        mock = types.SimpleNamespace()
-        mock.dialect = "PostgreSQL"
-        mock.run_sql_is_set = True
-
-        def _ask(question, allow_llm_to_see_data=False):
-            import pandas as pd
-            sql = f"-- Mock SQL for: {question}"
-            df = pd.DataFrame({"message": ["Mock mode — Vanna not initialized"]})
-            return sql, df, None
-
-        def _generate_sql(question):
-            return f"SELECT 1; -- Mock SQL for: {question}"
-
-        def _run_sql(sql):
-            import pandas as pd
-            return pd.DataFrame({"result": ["Mock mode"]})
-
-        def _train(question=None, sql=None, ddl=None, documentation=None):
-            return "mock-training-id-0001"
-
-        def _get_training_data():
-            import pandas as pd
-            return pd.DataFrame(
-                [{"id": "mock-001", "training_data_type": "sql", "question": "mock", "sql": "SELECT 1"}]
-            )
-
-        def _remove_training_data(id):
-            return True
-
-        def _generate_question(sql):
-            return "What does this SQL query do?"
-
-        mock.ask = _ask
-        mock.generate_sql = _generate_sql
-        mock.run_sql = _run_sql
-        mock.train = _train
-        mock.get_training_data = _get_training_data
-        mock.remove_training_data = _remove_training_data
-        mock.generate_question = _generate_question
-        return mock
-
-    # Mock config for testing
-    from dataclasses import dataclass, field
-
-    @dataclass
-    class _MockMCPConfig:
-        host: str = "0.0.0.0"
-        port: int = 8000
-        transport: str = "streamable-http"
-        stateless: bool = True
-        json_response: bool = True
-        max_request_body_size: int = 8 * 1024 * 1024
-
-    @dataclass
-    class _MockAppConfig:
-        mcp: _MockMCPConfig = field(default_factory=_MockMCPConfig)
-
-    def get_config() -> _MockAppConfig:  # type: ignore[no-redef]
-        return _MockAppConfig()
-
-    AppConfig = _MockAppConfig  # type: ignore[assignment, misc]
-
 
 # ============================================================================
 # 全局 Vanna 实例持有器
@@ -226,8 +129,7 @@ def _format_error(error: Exception) -> str:
 from mcp.server.fastmcp import FastMCP
 
 # 从 config.py 加载 MCP 配置（由 .env / 进程环境变量提供）
-_app_config = get_config()
-_mcp_config = _app_config.mcp
+_mcp_config = get_config().mcp
 
 # 推荐生产配置: 无状态 HTTP + JSON 响应
 # - stateless_http=True: 每个请求独立处理, 无会话状态, 支持水平扩展
@@ -286,12 +188,22 @@ def ask(question: str, allow_llm_to_see_data: bool = False) -> str:
     logger.info("Tool 'ask' called: question='%s', allow_llm_to_see_data=%s", question, allow_llm_to_see_data)
     try:
         vn = get_vanna()
-        sql, df, fig = vn.ask(question, allow_llm_to_see_data=allow_llm_to_see_data)
+        sql = vn.generate_sql(question, allow_llm_to_see_data=allow_llm_to_see_data)
+        if not sql or not sql.strip():
+            raise ValueError("No SQL was generated")
+        df = vn.run_sql(sql)
+        if df is None:
+            raise RuntimeError("SQL execution did not return a result")
+        if not df.empty:
+            try:
+                vn.train(question=question, sql=sql)
+            except Exception:
+                logger.warning("Auto-training failed after a successful query", exc_info=True)
 
         result = {
             "sql": sql,
-            "results": df.to_markdown() if df is not None else None,
-            "row_count": len(df) if df is not None else 0,
+            "results": df.to_markdown(),
+            "row_count": len(df),
         }
         logger.info("Tool 'ask' succeeded: sql=%s, row_count=%s", sql[:80] if sql else "None", result["row_count"])
         return json.dumps(result, ensure_ascii=False, default=str)
@@ -381,8 +293,7 @@ def train_sql(question: str, sql: str) -> str:
             Example: "SELECT DATE_TRUNC('month', order_date), SUM(amount) FROM orders GROUP BY 1"
 
     Returns:
-        Training data ID (e.g., "abc123-sql"). This ID can be used with
-        remove_training_data to delete this training entry.
+        Training data ID (e.g., "abc123-sql").
         On error, returns: {"error": "...", "error_type": "..."}
     """
     logger.info("Tool 'train_sql' called: question='%s', sql=%s", question, sql[:80] if sql else "None")
@@ -482,32 +393,6 @@ def get_training_data() -> str:
         return result
     except Exception as e:
         logger.error("Tool 'get_training_data' failed: %s\n%s", e, traceback.format_exc())
-        return _format_error(e)
-
-
-@mcp.tool()
-def remove_training_data(id: str) -> str:
-    """Remove training data by ID.
-
-    Deletes a specific training data entry from Vanna's ChromaDB vector store.
-
-    Args:
-        id: Training data ID to remove.
-            IDs can be obtained from get_training_data.
-            Example: "abc123-sql", "def456-ddl", "ghi789-doc"
-
-    Returns:
-        "true" if the training data was successfully removed, "false" otherwise.
-        On error, returns: {"error": "...", "error_type": "..."}
-    """
-    logger.info("Tool 'remove_training_data' called: id=%s", id)
-    try:
-        vn = get_vanna()
-        success = vn.remove_training_data(id=id)
-        logger.info("Tool 'remove_training_data' succeeded: id=%s, removed=%s", id, success)
-        return str(success).lower()
-    except Exception as e:
-        logger.error("Tool 'remove_training_data' failed: %s\n%s", e, traceback.format_exc())
         return _format_error(e)
 
 
@@ -644,37 +529,11 @@ logger.info("Starlette ASGI app configured: mount=/vanna, endpoint=/vanna/mcp, C
 # 启动入口
 # ============================================================================
 if __name__ == "__main__":
-    # 方式1: 直接运行 (开发模式)
-    # python server.py
-    #
-    # 方式2: uvicorn (生产模式, 推荐在 run.sh 中使用)
-    # uvicorn server:app --host 0.0.0.0 --port 8000 --workers 4
-    #
-    # 方式3: mcp.run (最简模式, 不含 Starlette 挂载)
-    # 取消下面注释即可使用
     import uvicorn
 
-    # 使用 config.py 的 MCPConfig (与环境变量兼容)
-    host = _mcp_config.host
-    port = _mcp_config.port
-    workers = int(os.getenv("MCP_WORKERS", "1"))
-
-    logger.info("Starting uvicorn: host=%s, port=%d, workers=%d", host, port, workers)
-
-    if workers > 1:
-        # 多 worker 模式 — 使用 uvicorn.run 的字符串引用方式
-        uvicorn.run(
-            "server:app",
-            host=host,
-            port=port,
-            workers=workers,
-            log_level="info",
-        )
-    else:
-        # 单 worker 模式 — 直接传入 app 对象 (支持热重载)
-        uvicorn.run(
-            app,
-            host=host,
-            port=port,
-            log_level="info",
-        )
+    uvicorn.run(
+        "server:app" if _mcp_config.workers > 1 else app,
+        host=_mcp_config.host,
+        port=_mcp_config.port,
+        workers=_mcp_config.workers,
+    )

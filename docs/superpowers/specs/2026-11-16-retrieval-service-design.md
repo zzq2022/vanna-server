@@ -29,9 +29,9 @@
 
 - `enabled`：是否启用 RetrievalService，默认 `true`。
 - `rerank_enabled`：是否调用 Rerank API，默认 `false`，避免未配置密钥时误发请求。
-- `rerank_base_url`、`rerank_api_key`、`rerank_model`、`rerank_timeout`、`max_results`。
+- `rerank_base_url`、`rerank_api_key`、`rerank_timeout`、`max_results`。模型由 Rerank 服务部署时选择。
 
-环境变量使用 `RETRIEVAL_ENABLED`、`RERANK_ENABLED`、`RERANK_BASE_URL`、`RERANK_API_KEY`、`RERANK_MODEL`、`RERANK_TIMEOUT`、`RERANK_MAX_RESULTS`。API Key 只从环境变量读取，不写入仓库文件或日志。
+环境变量使用 `RETRIEVAL_ENABLED`、`RERANK_ENABLED`、`RERANK_BASE_URL`、`RERANK_API_KEY`、`RERANK_TIMEOUT`、`RERANK_MAX_RESULTS`。API Key 只从环境变量读取，不写入仓库文件或日志。
 
 ## 数据流
 

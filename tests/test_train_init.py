@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
@@ -13,7 +13,6 @@ from schema_ddl import (
     prune_ddl,
 )
 from train import (
-    clear_training_store,
     header_indexes,
     initialize_training,
     question_sql_pairs,
@@ -135,14 +134,50 @@ class _Collection:
         self.ids = list(ids)
         self.deleted: list[str] = []
 
-    def get(self) -> dict[str, list[str]]:
+    def get(self, include) -> dict[str, list[str]]:
         return {"ids": list(self.ids)}
 
     def delete(self, ids: list[str]) -> None:
         self.deleted.extend(ids)
+        self.ids = [value for value in self.ids if value not in ids]
 
 
 class TrainInitTests(unittest.TestCase):
+    def test_schema_read_failure_preserves_training_data(self):
+        vn = Mock(dialect='MySQL')
+        vn.sql_collection = _Collection(['old-sql'])
+        vn.ddl_collection = _Collection(['old-ddl'])
+        vn.documentation_collection = _Collection(['old-doc'])
+
+        with patch('train.mysql_table_ddls', side_effect=RuntimeError('database unavailable')):
+            with self.assertRaisesRegex(RuntimeError, 'database unavailable'):
+                initialize_training(vn)
+
+        self.assertEqual(vn.sql_collection.ids, ['old-sql'])
+        self.assertEqual(vn.ddl_collection.ids, ['old-ddl'])
+        self.assertEqual(vn.documentation_collection.ids, ['old-doc'])
+
+    def test_embedding_failure_preserves_old_entries_and_removes_new_entries(self):
+        vn = Mock(dialect='MySQL')
+        vn.sql_collection = _Collection(['old-sql'])
+        vn.ddl_collection = _Collection(['old-ddl'])
+        vn.documentation_collection = _Collection(['old-doc'])
+
+        def train_ddl(ddl):
+            if ddl == 'second':
+                raise RuntimeError('embedding unavailable')
+            vn.ddl_collection.ids.append('new-ddl')
+            return 'new-ddl'
+
+        vn.train.side_effect = train_ddl
+        with patch('train.mysql_table_ddls', return_value=['first', 'second']):
+            with self.assertRaisesRegex(RuntimeError, 'embedding unavailable'):
+                initialize_training(vn)
+
+        self.assertEqual(vn.sql_collection.ids, ['old-sql'])
+        self.assertEqual(vn.ddl_collection.ids, ['old-ddl'])
+        self.assertEqual(vn.documentation_collection.ids, ['old-doc'])
+
     def test_header_indexes_and_pairs_skip_blank_rows(self):
         self.assertEqual(header_indexes(["用户问题", "SQL语句"]), (0, 1))
         with tempfile.TemporaryDirectory() as directory:
@@ -165,12 +200,13 @@ class TrainInitTests(unittest.TestCase):
             [("有多少设备", "SELECT COUNT(*) FROM equipment")],
         )
 
-    def test_initialize_clears_store_then_trains_ddl_and_questions(self):
+    def test_initialize_replaces_obsolete_entries_and_keeps_existing_matches(self):
         vanna = Mock()
         vanna.dialect = "MySQL"
         vanna.sql_collection = _Collection(["old-sql"])
-        vanna.ddl_collection = _Collection([])
+        vanna.ddl_collection = _Collection(["same-ddl"])
         vanna.documentation_collection = _Collection(["old-doc"])
+        vanna.train.side_effect = ["same-ddl", "new-sql"]
 
         def run_sql(sql: str) -> pd.DataFrame:
             if "table_name = 'va_dictionary_tbl'" in sql:
@@ -198,6 +234,7 @@ class TrainInitTests(unittest.TestCase):
             summary = initialize_training(vanna, path, workbook_required=True)
 
         self.assertEqual(vanna.sql_collection.deleted, ["old-sql"])
+        self.assertEqual(vanna.ddl_collection.ids, ["same-ddl"])
         self.assertEqual(vanna.documentation_collection.deleted, ["old-doc"])
         self.assertEqual(summary, {"removed": 2, "ddl": 1, "question_sql": 1})
         self.assertEqual(
@@ -215,18 +252,6 @@ class TrainInitTests(unittest.TestCase):
 
         with self.assertRaises(ConfigurationError):
             initialize_training(vanna)
-
-    def test_clear_training_store_keeps_empty_collections(self):
-        vanna = Mock()
-        vanna.sql_collection = _Collection([])
-        vanna.ddl_collection = _Collection(["ddl-1"])
-        vanna.documentation_collection = _Collection([])
-
-        removed = clear_training_store(vanna)
-
-        self.assertEqual(removed, 1)
-        self.assertEqual(vanna.ddl_collection.deleted, ["ddl-1"])
-
 
 if __name__ == "__main__":
     unittest.main()
